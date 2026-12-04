@@ -801,32 +801,23 @@ func (c *Checker) check(kafkaLatestBlockNumber uint64) (*ReplicaStateChangeNotif
 		return nil, fmt.Errorf("no node")
 	}
 	readyNodes := 0
+	// 就绪副本的最低高度决定可发布的高度。
+	latestBlockNumber := uint64(math.MaxUint64)
 	for _, nodeState := range nodeStates {
 		if nodeState.StateType == 1 {
 			readyNodes++
+			latestBlockNumber = min(latestBlockNumber, nodeState.LatestBlockNumber)
 		}
 	}
-	// latestBlockNumber 是所有ready节点中，高度最低的节点的高度
-	latestBlockNumber := math.MaxInt64
-	if float64(readyNodes)/float64(len(nodeStates)) >= c.config.ReadyRatio {
-		for _, nodeState := range nodeStates {
-			if nodeState.StateType == 1 {
-				if latestBlockNumber > int(nodeState.LatestBlockNumber) {
-					latestBlockNumber = int(nodeState.LatestBlockNumber)
-				}
-			}
-		}
-		return &ReplicaStateChangeNotification{
-			LatestBlockNumber: (*hexutil.Big)(big.NewInt(int64(latestBlockNumber))),
-			ReplicaStates:     nodeStates,
-		}, nil
+
+	notification := &ReplicaStateChangeNotification{ReplicaStates: nodeStates}
+	readyRatio := float64(readyNodes) / float64(len(nodeStates))
+	if readyNodes > 0 && readyRatio >= c.config.ReadyRatio {
+		notification.LatestBlockNumber = (*hexutil.Big)(new(big.Int).SetUint64(latestBlockNumber))
 	} else {
-		log.Printf("ready nodes ratio %.2f below threshold %.2f", float64(readyNodes)/float64(len(nodeStates)), c.config.ReadyRatio)
-		return &ReplicaStateChangeNotification{
-			LatestBlockNumber: nil,
-			ReplicaStates:     nodeStates,
-		}, nil
+		log.Printf("replicas not ready: %d/%d ready, threshold %.2f", readyNodes, len(nodeStates), c.config.ReadyRatio)
 	}
+	return notification, nil
 }
 
 // waitReplicasReady 每隔 check_interval_ms 轮询一次副本，直到 ready_ratio 比例的副本追上
@@ -901,7 +892,7 @@ func (c *Checker) checkAndNotify(kafkaLatestBlockNumber uint64, timeout time.Dur
 		return false
 	}
 	if replicaStateChange.LatestBlockNumber != nil {
-		c.ReplicaLatestBlockNumber = uint64(replicaStateChange.LatestBlockNumber.ToInt().Int64())
+		c.ReplicaLatestBlockNumber = replicaStateChange.LatestBlockNumber.ToInt().Uint64()
 		log.Printf("ReplicaLatestBlockNumber %d", c.ReplicaLatestBlockNumber)
 	}
 	if replicaStateChange != nil {
@@ -960,7 +951,7 @@ func (c *Checker) WriteReplicaStateChangeToEtcd(writer *clientv3.Client, replica
 
 	// 只在LatestBlockNumber变化时写入etcd
 	if replicaStateChange.LatestBlockNumber != nil {
-		currentBlockNumber := uint64(replicaStateChange.LatestBlockNumber.ToInt().Int64())
+		currentBlockNumber := replicaStateChange.LatestBlockNumber.ToInt().Uint64()
 		if currentBlockNumber != c.lastWrittenBlockNumber {
 			type LastBlockBumber struct {
 				LatestBlockNumber *hexutil.Big `json:"latestBlockNumber"`
