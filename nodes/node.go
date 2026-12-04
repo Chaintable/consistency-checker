@@ -110,12 +110,12 @@ func (node *Node) EthBlockNumber(timeout time.Duration) (uint64, error) {
 		log.Printf("eth_blockNumber returns invalid block number: %v\n", rsp.Result)
 		return 0, fmt.Errorf("eth_blockNumber returns invalid block number: %v", rsp.Result)
 	}
-	blockNum, err := strconv.ParseInt(blockNumStr, 0, 64)
+	blockNum, err := strconv.ParseUint(blockNumStr, 0, 64)
 	if err != nil {
 		log.Printf("eth_blockNumber returns invalid block number: %v\n", blockNumStr)
 		return 0, fmt.Errorf("eth_blockNumber returns invalid block number: %v", blockNumStr)
 	}
-	return uint64(blockNum), nil
+	return blockNum, nil
 }
 
 func (node *Node) Check(kafkaLatestBlockNumber uint64, timeout time.Duration) NodeWithHeight {
