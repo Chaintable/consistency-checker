@@ -1,17 +1,11 @@
 name: build
 
-# CI + dev images. Versioned/release images are handled by release.yml (separate file).
-# STANDARD = push-on-PR: PR builds AND push a SHA-tagged dev image, so you can
-# `docker pull` the PR image and test it before merging. Do NOT gate the push off on PR.
-#   - pull_request -> build + push a SHA-tagged dev image (+ manifest)
-#   - workflow_dispatch -> same
+# PR builds only. Images are published by release.yml from main and release tags.
 on:
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 env:
-  AWS_REGION: us-east-1
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
   IMAGE_NAME: consistency-checkerx
   DOCKERFILE: Dockerfile
@@ -69,7 +63,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write        # REQUIRED — without it the OIDC role assume fails ("Could not load credentials")
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,67 +73,16 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          # Org-level secret (visibility=all). New Chaintable repos inherit it automatically.
-          # The IAM role github-actions-ecr-public trusts repo:Chaintable/*:* and can push to public ECR.
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Public ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-        with:
-          registry-type: public          # REQUIRED for public.ecr.aws (default is private ECR login -> push 403)
-
-      - name: Build & Push (per-arch)
+      - name: Build (per-arch)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
           platforms: linux/${{ matrix.arch }}
-          push: true                       # push-on-PR standard: PR pushes a SHA image you can pull + test. Do NOT gate this on `!= pull_request`.
+          push: false
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.REVISION }}-${{ matrix.arch }}
           cache-from: type=gha,scope=build-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
           provenance: false
           sbom: false
 
-  manifest:
-    name: merge-manifest
-    needs: build
-    # No event gate: PR pushed per-arch images too (push-on-PR), so merge the manifest on PR as well.
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Set revision (commit SHA)
-        run: echo "REVISION=$(git rev-parse --short=8 HEAD)" >> $GITHUB_ENV
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Public ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-        with:
-          registry-type: public
-
-      - name: Merge multi-arch manifest
-        run: |
-          docker buildx imagetools create \
-            -t ${REGISTRY}/${IMAGE_NAME}:${REVISION} \
-            ${REGISTRY}/${IMAGE_NAME}:${REVISION}-amd64 \
-            ${REGISTRY}/${IMAGE_NAME}:${REVISION}-arm64
-
-      - name: Inspect
-        run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.REVISION }}
