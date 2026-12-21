@@ -1256,13 +1256,13 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	// 0. 消息校验。两条短路路径不跳过 singleton 对齐：上一轮可能在通知已发出之后、
 	//    对齐失败时返回 false，重试时若直接提交，singleton 要等下一条消息才会补齐。
 	if c.isDuplicateBlockNotification(blockNotice) {
-		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton(blockNotice) && c.finishForkScan(position)
+		return c.prepareForkScan(blockNotice, position) && c.alignOuterSingleton(blockNotice) && c.finishForkScan(position)
 	}
 	// 幂等短路：本消息 new 链尾已等于 latest，说明上次已处理到 WriteNewBlockNotice
 	// 只是整条 Process 未提交（如 reorg 消息后续步骤失败）。对齐后提交前进，避免死锁重试。
 	if c.isAlreadyProcessed(blockNotice) {
 		log.Printf("msg already processed (latest == newBlocks tail), align and advance")
-		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton(blockNotice) && c.finishForkScan(position)
+		return c.prepareForkScan(blockNotice, position) && c.alignOuterSingleton(blockNotice) && c.finishForkScan(position)
 	}
 	prefix, err := c.publishedPrefix(blockNotice, c.latestOuterBlockChangeNotification)
 	if err != nil {
@@ -1344,7 +1344,7 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	}
 
 	// 8. 对于从切换成leader的情况，进行topic align
-	if !c.AlignOuterSingleton(blockNotice) {
+	if !c.alignOuterSingleton(blockNotice) {
 		log.Printf("align outer singleton error")
 		return false
 	}
@@ -1433,8 +1433,13 @@ func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *t
 	return true, nil
 }
 
-// AlignOuterSingleton 不传通知时使用原有通用对齐；传入当前通知时优先恢复其部分发布。
-func (c *Checker) AlignOuterSingleton(notices ...*types.BlockChangeNotification) bool {
+// AlignOuterSingleton 保留原有无参入口，使用通用对齐逻辑。
+func (c *Checker) AlignOuterSingleton() bool {
+	return c.alignOuterSingleton(nil)
+}
+
+// alignOuterSingleton 传入当前通知时优先恢复其部分发布；nil 表示使用原有通用对齐。
+func (c *Checker) alignOuterSingleton(notice *types.BlockChangeNotification) bool {
 	// 无需outer singleton对齐
 	if c.etcdLock == nil {
 		return true
@@ -1447,14 +1452,14 @@ func (c *Checker) AlignOuterSingleton(notices ...*types.BlockChangeNotification)
 	if c.latestOuterBlockChangeNotification == nil {
 		return true
 	}
-	if len(notices) > 0 {
+	if notice != nil {
 		// 上次补发可能只成功了一部分，每次重试都重读真实尾消息，不复用旧缓存。
 		tail, err := c.fetchLatestOuterSingleBlockNotice()
 		if err != nil {
 			log.Printf("read singleton replay tail: %v", err)
 			return false
 		}
-		resumed, err := c.alignNoticeSingleton(notices[0], tail)
+		resumed, err := c.alignNoticeSingleton(notice, tail)
 		if err != nil {
 			log.Printf("resume singleton notification: %v", err)
 			return false
