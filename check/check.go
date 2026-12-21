@@ -1176,14 +1176,15 @@ func (c *Checker) Process(blockNotice *types.BlockChangeNotification, blockTimin
 	return c.processNotice(blockNotice, blockTimings, nil)
 }
 
-// publishedPrefix recognizes an interrupted notification from the authoritative
-// outer tail. Validate the whole replacement before using it as replay evidence.
-// A drop tail is an event, not the canonical head before the notification.
+// publishedPrefix 判断 topic 尾消息是否对应本通知已发布的一段前缀。
+// 返回 nil 表示无法识别，交回原有连续性校验；匹配后发现证据矛盾则报错，拒绝猜测恢复。
+// 尾消息可能是 drop 事件，不能直接当作当前 canonical 链头。
 func (c *Checker) publishedPrefix(n *types.BlockChangeNotification, tail *types.OuterBlockChangeNotification) ([]outerNoticeKey, error) {
 	if tail == nil || len(n.NewBlocks) == 0 {
 		return nil, nil
 	}
 	var events []types.OuterBlockChangeNotification
+	// 与实际发布顺序一致：旧分支从高到低 drop，新分支从低到高发布。
 	for i := len(n.DropBlocks) - 1; i >= 0; i-- {
 		b := n.DropBlocks[i]
 		events = append(events, types.OuterBlockChangeNotification{Hash: b.Hash, BlockNumber: b.BlockNumber, IsFork: true})
@@ -1193,6 +1194,7 @@ func (c *Checker) publishedPrefix(n *types.BlockChangeNotification, tail *types.
 	}
 	end := -1
 	for i, e := range events {
+		// 同一 hash 的 drop/new 含义相反，恢复位置必须同时匹配高度和 IsFork。
 		if e.Hash == tail.Hash && e.BlockNumber == tail.BlockNumber && e.IsFork == tail.IsFork {
 			end = i
 			break
@@ -1225,8 +1227,8 @@ func (c *Checker) publishedPrefix(n *types.BlockChangeNotification, tail *types.
 			return nil, fmt.Errorf("replay branches do not share an ancestor")
 		}
 	}
-	// New-block publication follows the canonical DB write. Require matching
-	// indexes so an unrelated or stale replacement cannot bypass continuity.
+	// 新块通知在整批 canonical DB 索引落盘之后发布，必须验证整条新分支。
+	// drop 尾消息可能早于本次落盘（例如重启后），不能要求它具有同样的 DB 证据。
 	if !tail.IsFork {
 		for _, b := range n.NewBlocks {
 			hash, ok, err := db.DB.GetCanonicalHashByNum(b.BlockNumber)
@@ -1267,6 +1269,8 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 		log.Printf("invalid partial replay: %v", err)
 		return false
 	}
+	// 只为已验证的部分发布放行：此时 latest 已推进，不能再按“尚未开始处理”校验。
+	// 未识别出的消息仍走原有 msgCheck，避免放宽普通消息的连续性要求。
 	if len(prefix) == 0 && !c.msgCheck(blockNotice) {
 		log.Printf("msg check error")
 		return false
@@ -1275,9 +1279,8 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 		return false
 	}
 	c.beginNotice(blockNotice)
-	// Startup reads version (or legacy singleton) tail. Do not infer the other
-	// destination's progress: existing per-destination delivery and alignment
-	// handle it independently.
+	// 启动时的 latest 来自 version topic（旧模式则来自 singleton）。
+	// 只标记这个目的地已发送；另一个 topic 可能进度不同，必须独立补齐。
 	destination := outerSingletonDestination
 	if c.config.IsVersionMode() {
 		destination = outerVersionDestination
@@ -1334,9 +1337,8 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 		log.Printf("write new block notice error")
 		return false
 	}
-	// A resumed prefix has now reached the complete authoritative tail. If
-	// singleton alignment fails, the next replay must reconcile against this
-	// published head, not the shorter tail read at startup.
+	// 本通知已在 authoritative topic 完整发布。若随后 singleton 对齐失败，
+	// 下次重试的扫描恢复基准应是这个完整链头，而不是启动时读到的较短前缀。
 	if !c.forkAligned && c.forkRecoveryAnchor != nil {
 		c.forkRecoveryAnchor = &db.ForkScanAnchor{Height: c.latestOuterBlockChangeNotification.BlockNumber, Hash: c.latestOuterBlockChangeNotification.Hash}
 	}
@@ -1376,15 +1378,16 @@ func (c *Checker) fetchLatestOuterSingleBlockNotice() (*types.OuterBlockChangeNo
 	return GetLastOuterBlockNotice(reader)
 }
 
-// alignNoticeSingleton resumes the singleton's own prefix of a fully published
-// version notification. In particular, a drop tail is not a canonical block.
+// alignNoticeSingleton 在 version 已发完本通知时，按 singleton 自己的尾消息补齐剩余事件。
+// 返回的 bool 表示是否适用此恢复路径；true + error 表示需要重试，不能转入通用对齐。
+// 不属于本通知的历史尾消息返回 false，继续使用原有的通用对齐逻辑。
 func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *types.OuterBlockChangeNotification) (bool, error) {
 	head := c.latestOuterBlockChangeNotification
 	if tail == nil || head == nil || head.IsFork || len(n.NewBlocks) == 0 || head.Hash != n.NewBlocks[len(n.NewBlocks)-1].Hash {
 		return false, nil
 	}
-	// Matching completed tails need no replay evidence or historical DB index.
-	// A rebuilt DB intentionally establishes its scan baseline at this head.
+	// 两个 topic 已处于同一个完整链头时无需补发，也不要求历史索引仍在。
+	// 兼容重建 DB 后直接以当前链头建立扫描基准的场景。
 	if !tail.IsFork && tail.ChainID == head.ChainID && tail.BlockNumber == head.BlockNumber && tail.Hash == head.Hash {
 		return true, nil
 	}
@@ -1400,6 +1403,8 @@ func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *t
 		return true, err
 	}
 	if len(prefix) == 0 {
+		// 也允许 singleton 一条都没发：普通增长停在父块，reorg 停在旧分支链头。
+		// 其余不相关的尾消息交回通用对齐，不能从本通知开头盲目补发。
 		first := n.NewBlocks[0]
 		before := !tail.IsFork && tail.ChainID == c.config.ChainID && tail.BlockNumber < math.MaxUint64 && tail.BlockNumber+1 == first.BlockNumber && tail.Hash == first.ParentHash
 		if len(n.DropBlocks) > 0 {
@@ -1416,6 +1421,7 @@ func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *t
 			blocks[b.Hash] = b
 		}
 	}
+	// 保留原通知顺序、时间戳与 IsFork，只补 singleton 尚未收到的后缀。
 	for _, key := range full[len(prefix):] {
 		b := blocks[key.hash]
 		notice := &types.OuterBlockChangeNotification{ChainID: c.config.ChainID, Hash: b.Hash, BlockNumber: b.BlockNumber, Timestamp: b.Timestamp, IsFork: key.isFork}
@@ -1427,6 +1433,7 @@ func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *t
 	return true, nil
 }
 
+// AlignOuterSingleton 不传通知时使用原有通用对齐；传入当前通知时优先恢复其部分发布。
 func (c *Checker) AlignOuterSingleton(notices ...*types.BlockChangeNotification) bool {
 	// 无需outer singleton对齐
 	if c.etcdLock == nil {
@@ -1441,6 +1448,7 @@ func (c *Checker) AlignOuterSingleton(notices ...*types.BlockChangeNotification)
 		return true
 	}
 	if len(notices) > 0 {
+		// 上次补发可能只成功了一部分，每次重试都重读真实尾消息，不复用旧缓存。
 		tail, err := c.fetchLatestOuterSingleBlockNotice()
 		if err != nil {
 			log.Printf("read singleton replay tail: %v", err)
