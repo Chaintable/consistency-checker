@@ -69,9 +69,10 @@ type Checker struct {
 	forkSchedule       forkScanSchedule
 	forkBatch          *forkScanBatch
 
-	// 以下两个函数字段默认指向真实实现，测试中可替换
-	checkReplicas func(kafkaLatestBlockNumber uint64) (*ReplicaStateChangeNotification, error)
-	writeOuter    func(writer *kafka.Writer, notice *types.OuterBlockChangeNotification) error
+	// 以下函数字段可在测试中替换；readSingletonTail 为 nil 时使用真实读取。
+	checkReplicas     func(kafkaLatestBlockNumber uint64) (*ReplicaStateChangeNotification, error)
+	writeOuter        func(writer *kafka.Writer, notice *types.OuterBlockChangeNotification) error
+	readSingletonTail func() (*types.OuterBlockChangeNotification, error)
 }
 
 // s3RetryMaxWait 是单次 S3 读写累计重试等待的上限；退避从 50ms 起步、每次翻倍、封顶 1s。
@@ -1175,6 +1176,75 @@ func (c *Checker) Process(blockNotice *types.BlockChangeNotification, blockTimin
 	return c.processNotice(blockNotice, blockTimings, nil)
 }
 
+// publishedPrefix recognizes an interrupted notification from the authoritative
+// outer tail. Validate the whole replacement before using it as replay evidence.
+// A drop tail is an event, not the canonical head before the notification.
+func (c *Checker) publishedPrefix(n *types.BlockChangeNotification, tail *types.OuterBlockChangeNotification) ([]outerNoticeKey, error) {
+	if tail == nil || len(n.NewBlocks) == 0 {
+		return nil, nil
+	}
+	var events []types.OuterBlockChangeNotification
+	for i := len(n.DropBlocks) - 1; i >= 0; i-- {
+		b := n.DropBlocks[i]
+		events = append(events, types.OuterBlockChangeNotification{Hash: b.Hash, BlockNumber: b.BlockNumber, IsFork: true})
+	}
+	for _, b := range n.NewBlocks {
+		events = append(events, types.OuterBlockChangeNotification{Hash: b.Hash, BlockNumber: b.BlockNumber})
+	}
+	end := -1
+	for i, e := range events {
+		if e.Hash == tail.Hash && e.BlockNumber == tail.BlockNumber && e.IsFork == tail.IsFork {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil, nil
+	}
+	if tail.ChainID != c.config.ChainID {
+		return nil, fmt.Errorf("replay tail belongs to another chain")
+	}
+	seen := make(map[common.Hash]struct{})
+	for _, blocks := range [][]types.BlockContext{n.DropBlocks, n.NewBlocks} {
+		for _, b := range blocks {
+			if _, exists := seen[b.Hash]; exists {
+				return nil, fmt.Errorf("duplicate replay block %s", b.Hash)
+			}
+			seen[b.Hash] = struct{}{}
+		}
+		for i := 1; i < len(blocks); i++ {
+			prev, next := blocks[i-1], blocks[i]
+			if prev.BlockNumber == math.MaxUint64 || next.BlockNumber != prev.BlockNumber+1 || next.ParentHash != prev.Hash {
+				return nil, fmt.Errorf("non-contiguous replay at height %d", next.BlockNumber)
+			}
+		}
+	}
+	if len(n.DropBlocks) > 0 {
+		old, replacement := n.DropBlocks[0], n.NewBlocks[0]
+		if old.BlockNumber != replacement.BlockNumber || old.ParentHash != replacement.ParentHash {
+			return nil, fmt.Errorf("replay branches do not share an ancestor")
+		}
+	}
+	// New-block publication follows the canonical DB write. Require matching
+	// indexes so an unrelated or stale replacement cannot bypass continuity.
+	if !tail.IsFork {
+		for _, b := range n.NewBlocks {
+			hash, ok, err := db.DB.GetCanonicalHashByNum(b.BlockNumber)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || hash != b.Hash {
+				return nil, fmt.Errorf("replay canonical mismatch at height %d", b.BlockNumber)
+			}
+		}
+	}
+	prefix := make([]outerNoticeKey, end+1)
+	for i, e := range events[:end+1] {
+		prefix[i] = outerNoticeKey{hash: e.Hash, isFork: e.IsFork}
+	}
+	return prefix, nil
+}
+
 func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, blockTimings map[common.Hash]time.Time, position *db.ForkScanPosition) bool {
 	c.Lock()
 	defer c.Unlock()
@@ -1184,15 +1254,20 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	// 0. 消息校验。两条短路路径不跳过 singleton 对齐：上一轮可能在通知已发出之后、
 	//    对齐失败时返回 false，重试时若直接提交，singleton 要等下一条消息才会补齐。
 	if c.isDuplicateBlockNotification(blockNotice) {
-		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton() && c.finishForkScan(position)
+		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton(blockNotice) && c.finishForkScan(position)
 	}
 	// 幂等短路：本消息 new 链尾已等于 latest，说明上次已处理到 WriteNewBlockNotice
 	// 只是整条 Process 未提交（如 reorg 消息后续步骤失败）。对齐后提交前进，避免死锁重试。
 	if c.isAlreadyProcessed(blockNotice) {
 		log.Printf("msg already processed (latest == newBlocks tail), align and advance")
-		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton() && c.finishForkScan(position)
+		return c.prepareForkScan(blockNotice, position) && c.AlignOuterSingleton(blockNotice) && c.finishForkScan(position)
 	}
-	if !c.msgCheck(blockNotice) {
+	prefix, err := c.publishedPrefix(blockNotice, c.latestOuterBlockChangeNotification)
+	if err != nil {
+		log.Printf("invalid partial replay: %v", err)
+		return false
+	}
+	if len(prefix) == 0 && !c.msgCheck(blockNotice) {
 		log.Printf("msg check error")
 		return false
 	}
@@ -1200,6 +1275,16 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 		return false
 	}
 	c.beginNotice(blockNotice)
+	// Startup reads version (or legacy singleton) tail. Do not infer the other
+	// destination's progress: existing per-destination delivery and alignment
+	// handle it independently.
+	destination := outerSingletonDestination
+	if c.config.IsVersionMode() {
+		destination = outerVersionDestination
+	}
+	for _, key := range prefix {
+		c.markDelivered(destination, key)
+	}
 
 	start := time.Now()
 
@@ -1249,9 +1334,15 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 		log.Printf("write new block notice error")
 		return false
 	}
+	// A resumed prefix has now reached the complete authoritative tail. If
+	// singleton alignment fails, the next replay must reconcile against this
+	// published head, not the shorter tail read at startup.
+	if !c.forkAligned && c.forkRecoveryAnchor != nil {
+		c.forkRecoveryAnchor = &db.ForkScanAnchor{Height: c.latestOuterBlockChangeNotification.BlockNumber, Hash: c.latestOuterBlockChangeNotification.Hash}
+	}
 
 	// 8. 对于从切换成leader的情况，进行topic align
-	if !c.AlignOuterSingleton() {
+	if !c.AlignOuterSingleton(blockNotice) {
 		log.Printf("align outer singleton error")
 		return false
 	}
@@ -1277,12 +1368,66 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 
 // fetchLatestOuterSingleBlockNotice 获取最新的 outer singleton block 通知
 func (c *Checker) fetchLatestOuterSingleBlockNotice() (*types.OuterBlockChangeNotification, error) {
+	if c.readSingletonTail != nil {
+		return c.readSingletonTail()
+	}
 	reader := util.NewKafkaReader(c.config.OuterBrokers, c.config.OuterNewBlockTopic, "")
 	defer reader.Close()
 	return GetLastOuterBlockNotice(reader)
 }
 
-func (c *Checker) AlignOuterSingleton() bool {
+// alignNoticeSingleton resumes the singleton's own prefix of a fully published
+// version notification. In particular, a drop tail is not a canonical block.
+func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *types.OuterBlockChangeNotification) (bool, error) {
+	head := c.latestOuterBlockChangeNotification
+	if tail == nil || head == nil || head.IsFork || len(n.NewBlocks) == 0 || head.Hash != n.NewBlocks[len(n.NewBlocks)-1].Hash {
+		return false, nil
+	}
+	// Matching completed tails need no replay evidence or historical DB index.
+	// A rebuilt DB intentionally establishes its scan baseline at this head.
+	if !tail.IsFork && tail.ChainID == head.ChainID && tail.BlockNumber == head.BlockNumber && tail.Hash == head.Hash {
+		return true, nil
+	}
+	full, err := c.publishedPrefix(n, head)
+	if err != nil {
+		return true, err
+	}
+	if len(full) != len(n.DropBlocks)+len(n.NewBlocks) {
+		return true, fmt.Errorf("version tail is not the completed notification")
+	}
+	prefix, err := c.publishedPrefix(n, tail)
+	if err != nil {
+		return true, err
+	}
+	if len(prefix) == 0 {
+		first := n.NewBlocks[0]
+		before := !tail.IsFork && tail.ChainID == c.config.ChainID && tail.BlockNumber < math.MaxUint64 && tail.BlockNumber+1 == first.BlockNumber && tail.Hash == first.ParentHash
+		if len(n.DropBlocks) > 0 {
+			oldHead := n.DropBlocks[len(n.DropBlocks)-1]
+			before = !tail.IsFork && tail.ChainID == c.config.ChainID && tail.BlockNumber == oldHead.BlockNumber && tail.Hash == oldHead.Hash
+		}
+		if !before {
+			return false, nil
+		}
+	}
+	blocks := make(map[common.Hash]types.BlockContext)
+	for _, list := range [][]types.BlockContext{n.DropBlocks, n.NewBlocks} {
+		for _, b := range list {
+			blocks[b.Hash] = b
+		}
+	}
+	for _, key := range full[len(prefix):] {
+		b := blocks[key.hash]
+		notice := &types.OuterBlockChangeNotification{ChainID: c.config.ChainID, Hash: b.Hash, BlockNumber: b.BlockNumber, Timestamp: b.Timestamp, IsFork: key.isFork}
+		if err := c.writeOuter(c.outerSingletonNewBlockWriter, notice); err != nil {
+			return true, err
+		}
+		c.markDelivered(outerSingletonDestination, key)
+	}
+	return true, nil
+}
+
+func (c *Checker) AlignOuterSingleton(notices ...*types.BlockChangeNotification) bool {
 	// 无需outer singleton对齐
 	if c.etcdLock == nil {
 		return true
@@ -1294,6 +1439,23 @@ func (c *Checker) AlignOuterSingleton() bool {
 	// 还没有outer消息
 	if c.latestOuterBlockChangeNotification == nil {
 		return true
+	}
+	if len(notices) > 0 {
+		tail, err := c.fetchLatestOuterSingleBlockNotice()
+		if err != nil {
+			log.Printf("read singleton replay tail: %v", err)
+			return false
+		}
+		resumed, err := c.alignNoticeSingleton(notices[0], tail)
+		if err != nil {
+			log.Printf("resume singleton notification: %v", err)
+			return false
+		}
+		if resumed {
+			c.isOuterSingletonAlign = true
+			c.cachedOuterSingleBlockChangeNotification = nil
+			return true
+		}
 	}
 
 	// 使用缓存的 singleton block，避免重复创建 kafka reader
