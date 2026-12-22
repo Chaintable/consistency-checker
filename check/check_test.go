@@ -9,6 +9,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
+// 编译期保护原有公开方法签名，包括接口实现和固定函数类型的兼容性。
+var _ func(*Checker) bool = (*Checker).AlignOuterSingleton
+
 func TestBlockEndToEndLatency(t *testing.T) {
 	hash := common.HexToHash("0x1234")
 	now := time.Date(2026, time.August, 10, 12, 0, 5, 0, time.UTC)
