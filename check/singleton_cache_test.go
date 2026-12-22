@@ -2,9 +2,11 @@ package check
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/Chaintable/consistency-checker/config"
+	"github.com/Chaintable/consistency-checker/db"
 	"github.com/Chaintable/pipeline/types"
 	"github.com/segmentio/kafka-go"
 )
@@ -93,5 +95,43 @@ func TestSingletonCacheClearedOnLeaderRelease(t *testing.T) {
 	b := scanBlock(11)
 	if !c.alignOuterSingleton(&types.BlockChangeNotification{NewBlocks: []types.BlockContext{b}}) || reads != 1 || !c.isOuterSingletonAlign {
 		t.Fatal("new leader reused the previous leadership's cached tail")
+	}
+}
+
+func TestSingletonCacheRetryReadsPartiallyPublishedOrdinaryNotice(t *testing.T) {
+	c, _ := newScanChecker(t, 10)
+	tail := c.latestOuterBlockChangeNotification
+	blocks := []types.BlockContext{scanBlock(11), scanBlock(12)}
+	if err := db.DB.WriteBlockInfos(blocks, []int64{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	c.etcdLock = &EtcdLock{}
+	c.latestOuterBlockChangeNotification = &types.OuterBlockChangeNotification{ChainID: 56, BlockNumber: 12, Hash: blocks[1].Hash}
+	// Reaching a cached height must read the real tail, not infer delivery.
+	c.cachedOuterSingleBlockChangeNotification = c.latestOuterBlockChangeNotification
+	reads := 0
+	c.readSingletonTail = func() (*types.OuterBlockChangeNotification, error) { reads++; return tail, nil }
+	var sent []outerNoticeKey
+	fail := true
+	c.writeOuter = func(_ *kafka.Writer, n *types.OuterBlockChangeNotification) error {
+		if n.Hash == blocks[1].Hash && fail {
+			fail = false
+			return errors.New("second singleton write failed")
+		}
+		copy := *n
+		tail = &copy
+		sent = append(sent, outerNoticeKey{hash: n.Hash, isFork: n.IsFork})
+		return nil
+	}
+	n := &types.BlockChangeNotification{NewBlocks: blocks}
+	if c.alignOuterSingleton(n) || reads != 1 || c.isOuterSingletonAlign || c.cachedOuterSingleBlockChangeNotification != nil {
+		t.Fatal("partial write failure retained stale alignment state")
+	}
+	if !c.alignOuterSingleton(n) || reads != 2 || !c.isOuterSingletonAlign {
+		t.Fatal("retry did not refresh the tail and complete alignment")
+	}
+	want := []outerNoticeKey{{hash: blocks[0].Hash}, {hash: blocks[1].Hash}}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("published sequence %v, want %v", sent, want)
 	}
 }
