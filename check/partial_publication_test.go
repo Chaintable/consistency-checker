@@ -275,6 +275,8 @@ func TestRestartResumesEachTopicFromItsOwnTail(t *testing.T) {
 					// New leader starts unaligned and reads different persisted Kafka tails.
 					c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: tails[version], lastWrittenBlockNumber: blocks[len(blocks)-1].BlockNumber, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
 					reopenForkScan(t, c)
+					// A cached old head must not hide a shorter replacement's recovery.
+					c.cachedOuterSingleBlockChangeNotification = &initial
 					readFail := true
 					c.readSingletonTail = func() (*types.OuterBlockChangeNotification, error) {
 						if readFail {

@@ -240,6 +240,7 @@ func (c *Checker) RevokeChainLeader() {
 		log.Printf("release etcd lock success")
 		c.etcdLock = nil
 		c.isOuterSingletonAlign = false
+		c.cachedOuterSingleBlockChangeNotification = nil
 	}
 }
 
@@ -1454,13 +1455,27 @@ func (c *Checker) alignOuterSingleton(notice *types.BlockChangeNotification) boo
 	if c.latestOuterBlockChangeNotification == nil {
 		return true
 	}
+	// 缓存仅用于普通追块时暂缓对齐，不能用于实际补发。reorg 和 drop 尾消息
+	// 必须读取真实进度：短 reorg 的替换链头可能低于 singleton 的 drop 高度。
+	head, cached := c.latestOuterBlockChangeNotification, c.cachedOuterSingleBlockChangeNotification
+	if (notice == nil || len(notice.DropBlocks) == 0) && !head.IsFork &&
+		cached != nil && !cached.IsFork && cached.ChainID == c.config.ChainID &&
+		head.BlockNumber < cached.BlockNumber {
+		return true
+	}
+	// 达到缓存高度或需要恢复时，每次重试都刷新。后续路径复用本次读取，
+	// 并且不保留补发前的尾消息，避免部分写入失败后按旧进度恢复。
+	c.cachedOuterSingleBlockChangeNotification = nil
+	tail, err := c.fetchLatestOuterSingleBlockNotice()
+	if err != nil {
+		log.Printf("get last outer singleton block notice error %+v", err)
+		return false
+	}
+	if tail == nil {
+		c.isOuterSingletonAlign = true
+		return true
+	}
 	if notice != nil {
-		// 上次补发可能只成功了一部分，每次重试都重读真实尾消息，不复用旧缓存。
-		tail, err := c.fetchLatestOuterSingleBlockNotice()
-		if err != nil {
-			log.Printf("read singleton replay tail: %v", err)
-			return false
-		}
 		resumed, err := c.alignNoticeSingleton(notice, tail)
 		if err != nil {
 			log.Printf("resume singleton notification: %v", err)
@@ -1473,32 +1488,12 @@ func (c *Checker) alignOuterSingleton(notice *types.BlockChangeNotification) boo
 		}
 	}
 
-	// 使用缓存的 singleton block，避免重复创建 kafka reader
-	if c.cachedOuterSingleBlockChangeNotification == nil {
-		latestOuterSingleBlockChangeNotification, err := c.fetchLatestOuterSingleBlockNotice()
-		if err != nil {
-			log.Printf("get last outer singleton block notice error %+v", err)
-			return false
-		}
-		if latestOuterSingleBlockChangeNotification == nil {
-			c.isOuterSingletonAlign = true
-			return true
-		}
-		c.cachedOuterSingleBlockChangeNotification = latestOuterSingleBlockChangeNotification
-	}
-
-	if c.latestOuterBlockChangeNotification.BlockNumber < c.cachedOuterSingleBlockChangeNotification.BlockNumber {
+	if head.BlockNumber < tail.BlockNumber {
+		c.cachedOuterSingleBlockChangeNotification = tail
 		return true
 	}
 
-	// align 前重新获取最新值
-	latestOuterSingleBlockChangeNotification, err := c.fetchLatestOuterSingleBlockNotice()
-	if err != nil {
-		log.Printf("get last outer singleton block notice error %+v", err)
-		return false
-	}
-	c.cachedOuterSingleBlockChangeNotification = latestOuterSingleBlockChangeNotification
-	err = c.align(c.latestOuterBlockChangeNotification, c.cachedOuterSingleBlockChangeNotification)
+	err = c.align(head, tail)
 	if err != nil {
 		log.Printf("align error %+v", err)
 		return false
