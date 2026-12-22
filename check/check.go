@@ -620,16 +620,15 @@ func (c *Checker) rewriteValidationAtKeyWithRetry(s3Key string, blockNumber uint
 }
 
 // rewriteDropBlocks 将被drop的块的validation标记为fork。
-// 失败不阻塞Process：同高度的标记会被rewriteForkBlocksAtSameHeight和定期巡检兜底，
-// 这里重试后仍失败只计数告警。
-func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
+// 旧尾部可能高于新链头，巡检无法兜底；失败必须阻止通知完成。
+func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) error {
 	for _, block := range dropBlocks {
 		blockValidation, err := c.getRawValidationByKeyWithReTry(c.blockValidationKey(&block))
 		if err != nil {
 			log.Printf("rewrite drop block %s at height %d: get validation error %+v",
 				block.Hash.String(), block.BlockNumber, err)
 			metrics.DropBlockRewriteFailures.Inc()
-			continue
+			return err
 		}
 		if blockValidation.IsFork {
 			continue
@@ -641,9 +640,45 @@ func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
 			log.Printf("rewrite drop block %s at height %d error %+v",
 				block.Hash.String(), block.BlockNumber, err)
 			metrics.DropBlockRewriteFailures.Inc()
-			continue
+			return err
 		}
 	}
+
+	return nil
+}
+
+// rewriteNoticeForkBlocks 把已知 drop 纳入同高度计划，先准备读取，再连续写 fork=true、canonical=false。
+// 没有替代块的旧尾部单独处理；全部必要改写成功后才允许发布通知。
+func (c *Checker) rewriteNoticeForkBlocks(dropBlocks, newBlocks []types.BlockContext, prefetched []*blockPrefetch) error {
+	byHeight := make(map[uint64]int, len(newBlocks))
+	for i, block := range newBlocks {
+		byHeight[block.BlockNumber] = i
+	}
+	var tail []types.BlockContext
+	for _, block := range dropBlocks {
+		i, ok := byHeight[block.BlockNumber]
+		if !ok {
+			tail = append(tail, block)
+			continue
+		}
+		hint := prefetched[i]
+		if hint.keysErr != nil || hint.keys == nil {
+			keys, err := c.listBlockValidationKeysCtx(context.Background(), block.BlockNumber)
+			if err != nil {
+				return err
+			}
+			hint.keys, hint.keysErr = keys, nil
+		}
+		// 预取 LIST 可能早于旧块上传；显式加入 drop key，避免漏标后恢复 canonical。
+		key := c.blockValidationKey(&block)
+		if !slices.Contains(hint.keys, key) {
+			hint.keys = append(hint.keys, key)
+		}
+	}
+	if err := c.rewriteForkBlocksAtSameHeight(newBlocks, prefetched); err != nil {
+		return err
+	}
+	return c.rewriteDropBlocks(tail)
 }
 
 // rewriteForkBlocksAtSameHeight 检查S3中相同高度但不同hash的区块，将其标记为fork, 严格。
@@ -723,6 +758,7 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 	}
 
 	var plan []forkRewrite
+	var canonicalRewrites []forkRewrite
 	canonicalFound := false
 	for _, key := range keys {
 		existingHashStr, ok := c.blockValidationHashFromKey(key)
@@ -749,12 +785,19 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 		}
 		rewritten := *validation
 		rewritten.IsFork = shouldFork
-		plan = append(plan, forkRewrite{key: key, hash: existingHashStr, validation: &rewritten})
+		rw := forkRewrite{key: key, hash: existingHashStr, validation: &rewritten}
+		if isCanonical {
+			canonicalRewrites = append(canonicalRewrites, rw)
+		} else {
+			plan = append(plan, rw)
+		}
 	}
 	if !canonicalFound {
 		return nil, fmt.Errorf("canonical block %s at height %d not found in S3",
 			canonicalHash, block.BlockNumber)
 	}
+	// canonical 必须最后恢复，不能依赖 S3 key 的字典序产生两个 false。
+	plan = append(plan, canonicalRewrites...)
 	return plan, nil
 }
 
@@ -1311,18 +1354,15 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	}
 	prefetched.wait()
 
-	// 3. 重写fork block
-	c.rewriteDropBlocks(dropBlocks)
-
-	// 4. 写入db
+	// 3. 整批写入 DB，保留巡检回退及 generation 失效保护。
 	if !c.writeBlockInfoToDB(newBlocks, prefetched.blocks) {
 		log.Printf("write block info to db error")
 		return false
 	}
 
-	// 5. 检查并重写S3中相同高度但不同hash的BlockValidation，标记IsFork=true
-	if err := c.rewriteForkBlocksAtSameHeight(newBlocks, prefetched.blocks); err != nil {
-		log.Printf("rewrite fork blocks at same height error %+v", err)
+	// 4. 按高度集中改写 S3：先标旧块 true，紧接着恢复 canonical false。
+	if err := c.rewriteNoticeForkBlocks(dropBlocks, newBlocks, prefetched.blocks); err != nil {
+		log.Printf("rewrite notice fork blocks error %+v", err)
 		return false
 	}
 

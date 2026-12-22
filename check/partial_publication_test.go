@@ -12,6 +12,7 @@ import (
 
 	"github.com/Chaintable/consistency-checker/db"
 	"github.com/Chaintable/pipeline/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/segmentio/kafka-go"
 )
@@ -329,8 +330,8 @@ func TestRestartResumesEachTopicFromItsOwnTail(t *testing.T) {
 	}
 }
 
-// Preserve the explicitly deferred CC-03 behavior; this is not its fix.
-func TestShortReorgDropFailureRemainsBestEffort(t *testing.T) {
+// A dropped tail above the replacement tip cannot rely on the scanner for repair.
+func TestShortReorgDropFailureBlocksPublicationUntilRetry(t *testing.T) {
 	c, m := newScanChecker(t, 10)
 	old := []types.BlockContext{scanBlock(11), scanBlock(12)}
 	publishScanBlocks(t, c, m, old, nil, 11)
@@ -343,8 +344,17 @@ func TestShortReorgDropFailureRemainsBestEffort(t *testing.T) {
 		}
 		return nil
 	}
-	if !c.processNotice(&types.BlockChangeNotification{DropBlocks: old, NewBlocks: blocks}, nil, scanPosition(12)) {
-		t.Fatal("expected existing code to return success despite tail PUT failure")
+	var sent []outerNoticeKey
+	c.writeOuter = func(_ *kafka.Writer, n *types.OuterBlockChangeNotification) error {
+		sent = append(sent, outerNoticeKey{hash: n.Hash, isFork: n.IsFork})
+		return nil
+	}
+	n := &types.BlockChangeNotification{DropBlocks: old, NewBlocks: blocks}
+	if c.processNotice(n, nil, scanPosition(12)) {
+		t.Fatal("tail PUT failure must prevent completion")
+	}
+	if len(sent) != 0 || c.forkState.Pending == nil {
+		t.Fatal("failed rewrite must remain pending without publishing")
 	}
 	if m.isFork(t, c.blockValidationKey(&old[1])) {
 		t.Fatal("expected incorrect false left at dropped height 12")
@@ -354,6 +364,17 @@ func TestShortReorgDropFailureRemainsBestEffort(t *testing.T) {
 	c.scanRecentForkBlocks(context.Background())
 	if m.isFork(t, c.blockValidationKey(&old[1])) {
 		t.Fatal("recent scanner unexpectedly covered height above new tip")
+	}
+	c.config.ForkScanLookback = -1
+	if !c.processNotice(n, nil, scanPosition(12)) {
+		t.Fatal("retry did not complete")
+	}
+	if !m.isFork(t, c.blockValidationKey(&old[1])) || c.forkState.Pending != nil {
+		t.Fatal("retry did not repair dropped tail and finish pending work")
+	}
+	want := []outerNoticeKey{{hash: old[1].Hash, isFork: true}, {hash: old[0].Hash, isFork: true}, {hash: blocks[0].Hash}}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("published %v, want %v", sent, want)
 	}
 }
 
@@ -431,5 +452,303 @@ func TestMatchingTopicTailsAlignWithoutHistoricalIndex(t *testing.T) {
 	}
 	if !c.isOuterSingletonAlign {
 		t.Fatal("matching tails not aligned")
+	}
+}
+
+// Returning to a previously forked branch exercises both directions of the flag.
+func prepareHeightRewrite(t *testing.T, canonicalFirst, legacy bool) (*Checker, *memoryScanS3, *types.BlockChangeNotification) {
+	t.Helper()
+	c, m := newScanChecker(t, 10)
+	if legacy {
+		c.config.Version = ""
+		c.config.OuterVersionNewBlockTopic = ""
+		c.config.ForkScanLookback = 64
+	}
+	a := []types.BlockContext{scanBlock(11), scanBlock(12), scanBlock(13)}
+	b := replayReplacementBlocks()
+	b = append(b, types.BlockContext{BlockNumber: 13, Hash: common.HexToHash("0xab13"), ParentHash: b[1].Hash})
+	if !canonicalFirst {
+		a, b = b, a
+	}
+	publishScanBlocks(t, c, m, a, nil, 11)
+	publishScanBlocks(t, c, m, b, a, 12)
+	return c, m, &types.BlockChangeNotification{DropBlocks: b, NewBlocks: a}
+}
+
+func TestHeightRewritePairsWritesBeforeMovingToNextHeight(t *testing.T) {
+	for _, canonicalFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canonicalSortsFirst=%v", canonicalFirst), func(t *testing.T) {
+			c, m, n := prepareHeightRewrite(t, canonicalFirst, false)
+			var mu sync.Mutex
+			var requests []string
+			m.before = func(r *http.Request) error {
+				mu.Lock()
+				requests = append(requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/bucket/"))
+				mu.Unlock()
+				return nil
+			}
+			m.afterPut = func() {
+				for i := range n.NewBlocks {
+					if !m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) && !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+						t.Fatal("rewrite exposed two false flags")
+					}
+				}
+			}
+			var sent []outerNoticeKey
+			c.writeOuter = func(_ *kafka.Writer, event *types.OuterBlockChangeNotification) error {
+				for i := range n.NewBlocks {
+					if m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) || !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+						t.Fatal("published before all heights were repaired")
+					}
+				}
+				sent = append(sent, outerNoticeKey{hash: event.Hash, isFork: event.IsFork})
+				return nil
+			}
+			if !c.processNotice(n, nil, scanPosition(13)) {
+				t.Fatal("switch-back failed")
+			}
+			var puts []string
+			for i, request := range requests {
+				if !strings.HasPrefix(request, "PUT ") {
+					continue
+				}
+				if len(puts) < 6 && len(puts)%2 == 0 {
+					canonical := "PUT " + c.blockValidationKey(&n.NewBlocks[len(puts)/2])
+					if i+1 >= len(requests) || requests[i+1] != canonical {
+						t.Fatalf("old-block PUT not immediately followed by canonical PUT: %v", requests[i:])
+					}
+				}
+				puts = append(puts, request)
+			}
+			var want []string
+			for i := range n.NewBlocks {
+				want = append(want, "PUT "+c.blockValidationKey(&n.DropBlocks[i]), "PUT "+c.blockValidationKey(&n.NewBlocks[i]))
+			}
+			if len(puts) < len(want) || !slices.Equal(puts[:len(want)], want) {
+				t.Fatalf("PUT order %v, want prefix %v", puts, want)
+			}
+			var events []outerNoticeKey
+			for i := len(n.DropBlocks) - 1; i >= 0; i-- {
+				events = append(events, outerNoticeKey{hash: n.DropBlocks[i].Hash, isFork: true})
+			}
+			for _, b := range n.NewBlocks {
+				events = append(events, outerNoticeKey{hash: b.Hash})
+			}
+			if !slices.Equal(sent, events) {
+				t.Fatalf("Kafka order %v, want %v", sent, events)
+			}
+		})
+	}
+}
+
+// Simulated crash: discard the Checker and reopen real Pebble, retaining S3 and
+// the published Kafka tail. This is not an external-process/Kafka integration test.
+func TestHeightRewriteRestartsAfterPartialS3Writes(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		for stopAfter := 1; stopAfter <= 6; stopAfter++ {
+			t.Run(fmt.Sprintf("legacy=%v/successfulPUTs=%d", legacy, stopAfter), func(t *testing.T) {
+				c, m, n := prepareHeightRewrite(t, true, legacy)
+				tail := *c.latestOuterBlockChangeNotification
+				puts, sent := 0, 0
+				crash := errors.New("simulated crash")
+				m.afterPut = func() {
+					puts++
+					if puts == stopAfter {
+						panic(crash)
+					}
+				}
+				c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
+				func() {
+					defer func() {
+						if got := recover(); got != crash {
+							t.Fatalf("crash = %v, want injected stop", got)
+						}
+					}()
+					c.processNotice(n, nil, scanPosition(13))
+				}()
+				if sent != 0 || (!legacy && c.forkState.Pending == nil) {
+					t.Fatal("partial S3 work must not publish or finish pending work")
+				}
+				for i, b := range n.NewBlocks {
+					hash, ok, err := db.DB.GetCanonicalHashByNum(b.BlockNumber)
+					if err != nil || !ok || hash != b.Hash {
+						t.Fatal("canonical DB batch was not fully committed")
+					}
+					if m.isFork(t, c.blockValidationKey(&b)) != (2*i+2 > stopAfter) || m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) != (2*i+1 <= stopAfter) {
+						t.Fatalf("unexpected partial S3 state at height %d", b.BlockNumber)
+					}
+				}
+				m.afterPut = nil
+				c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &tail, lastWrittenBlockNumber: 13, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }}
+				reopenForkScan(t, c)
+				c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
+				if !c.processNotice(n, nil, scanPosition(13)) {
+					t.Fatal("restart did not resume partial S3 rewrite")
+				}
+				for i := range n.NewBlocks {
+					if m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) || !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+						t.Fatal("restart did not converge")
+					}
+				}
+				if sent != 6 || (!legacy && c.forkState.Pending != nil) {
+					t.Fatal("restart did not finish publication and pending state")
+				}
+			})
+		}
+	}
+}
+
+func TestHeightRewritePUTFailureCanRetry(t *testing.T) {
+	for _, failCanonical := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canonicalPUT=%v", failCanonical), func(t *testing.T) {
+			c, m, n := prepareHeightRewrite(t, true, false)
+			failed := n.DropBlocks[0]
+			if failCanonical {
+				failed = n.NewBlocks[0]
+			}
+			m.before = func(r *http.Request) error {
+				if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, failed.Hash.String()) {
+					return errors.New("injected PUT failure")
+				}
+				return nil
+			}
+			sent := 0
+			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
+			if c.processNotice(n, nil, scanPosition(13)) || sent != 0 || c.forkState.Pending == nil {
+				t.Fatal("failed PUT must block completion and publication")
+			}
+			if !m.isFork(t, c.blockValidationKey(&n.NewBlocks[0])) || m.isFork(t, c.blockValidationKey(&n.DropBlocks[0])) != failCanonical {
+				t.Fatal("failed PUT advanced canonical or left unexpected old-block flag")
+			}
+			m.before = nil
+			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 || c.forkState.Pending != nil {
+				t.Fatal("retry did not finish")
+			}
+		})
+	}
+}
+
+func TestHeightRewriteIncludesKnownDropOutsidePrefetch(t *testing.T) {
+	c, m, n := prepareHeightRewrite(t, true, false)
+	prefetched := c.prefetchNewBlocks(n.NewBlocks)
+	prefetched.wait()
+	for i, block := range n.DropBlocks {
+		key := c.blockValidationKey(&block)
+		prefetched.blocks[i].keys = slices.DeleteFunc(prefetched.blocks[i].keys, func(k string) bool { return k == key })
+	}
+	m.afterPut = func() {
+		for i := range n.NewBlocks {
+			if !m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) && !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+				t.Fatal("stale prefetch allowed canonical restoration before marking known drop")
+			}
+		}
+	}
+	if err := c.rewriteNoticeForkBlocks(n.DropBlocks, n.NewBlocks, prefetched.blocks); err != nil {
+		t.Fatal(err)
+	}
+	for i := range n.NewBlocks {
+		if m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) || !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+			t.Fatal("known drop outside prefetch was not repaired")
+		}
+	}
+}
+
+func TestForkScanWritesForkBeforeRestoringCanonical(t *testing.T) {
+	c, m, n := prepareHeightRewrite(t, false, false)
+	canonical, fork := n.DropBlocks[0], n.NewBlocks[0]
+	m.set(t, c.blockValidationKey(&canonical), true)
+	m.set(t, c.blockValidationKey(&fork), false)
+	m.afterPut = func() {
+		if !m.isFork(t, c.blockValidationKey(&canonical)) && !m.isFork(t, c.blockValidationKey(&fork)) {
+			t.Fatal("scanner restored canonical before marking fork")
+		}
+	}
+	if err := c.scanForkBlocksAtHeight(context.Background(), canonical.BlockNumber); err != nil {
+		t.Fatal(err)
+	}
+	if m.isFork(t, c.blockValidationKey(&canonical)) || !m.isFork(t, c.blockValidationKey(&fork)) {
+		t.Fatal("scanner did not converge")
+	}
+}
+
+func TestHeightRewriteMultipleBranchesAndReadFailure(t *testing.T) {
+	for _, failRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forkGETFails=%v", failRead), func(t *testing.T) {
+			c, m, n := prepareHeightRewrite(t, true, false)
+			third := types.BlockContext{BlockNumber: 11, Hash: common.HexToHash("0xab10"), ParentHash: scanHash(10)}
+			// Simulate another non-canonical object uploaded with its initial false flag.
+			m.set(t, c.blockValidationKey(&third), false)
+			m.afterPut = func() {
+				if !m.isFork(t, c.blockValidationKey(&n.NewBlocks[0])) &&
+					(!m.isFork(t, c.blockValidationKey(&n.DropBlocks[0])) || !m.isFork(t, c.blockValidationKey(&third))) {
+					t.Fatal("canonical restored before all other branches were marked fork")
+				}
+			}
+			sent := 0
+			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
+			if failRead {
+				m.before = func(r *http.Request) error {
+					if r.Method == "GET" && strings.HasSuffix(r.URL.Path, third.Hash.String()) {
+						return errors.New("fork validation unavailable")
+					}
+					return nil
+				}
+				before := m.puts
+				if c.processNotice(n, nil, scanPosition(13)) || sent != 0 || m.puts != before {
+					t.Fatal("failed planning must not start S3 writes or publish")
+				}
+				m.before = nil
+			}
+			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
+				t.Fatal("multi-branch rewrite did not complete")
+			}
+			for i, b := range n.NewBlocks {
+				if m.isFork(t, c.blockValidationKey(&b)) || !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+					t.Fatal("multi-branch rewrite did not converge")
+				}
+			}
+			if !m.isFork(t, c.blockValidationKey(&third)) {
+				t.Fatal("third branch remained canonical")
+			}
+		})
+	}
+}
+
+type rewriteS3ClientFunc func(*http.Request) (*http.Response, error)
+
+func (f rewriteS3ClientFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHeightRewriteRetriesAfterSuccessfulPUTLosesResponse(t *testing.T) {
+	c, m, n := prepareHeightRewrite(t, true, false)
+	lost := false
+	options := c.outerS3Reader.Options()
+	options.HTTPClient = rewriteS3ClientFunc(func(r *http.Request) (*http.Response, error) {
+		response, err := m.Do(r)
+		if err == nil && !lost && r.Method == "PUT" && strings.HasSuffix(r.URL.Path, n.NewBlocks[1].Hash.String()) {
+			lost = true
+			if err := response.Body.Close(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("connection lost after S3 accepted canonical PUT")
+		}
+		return response, err
+	})
+	c.outerS3Reader = s3.New(options)
+	m.afterPut = func() {
+		for i := range n.NewBlocks {
+			if !m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) && !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+				t.Fatal("retry after ambiguous PUT exposed two false flags")
+			}
+		}
+	}
+	sent := 0
+	c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
+	if !c.processNotice(n, nil, scanPosition(13)) || !lost || sent != 6 || c.forkState.Pending != nil {
+		t.Fatal("successful PUT with lost response did not recover")
+	}
+	for i := range n.NewBlocks {
+		if m.isFork(t, c.blockValidationKey(&n.NewBlocks[i])) || !m.isFork(t, c.blockValidationKey(&n.DropBlocks[i])) {
+			t.Fatal("retry after ambiguous PUT did not converge")
+		}
 	}
 }
