@@ -357,6 +357,60 @@ func TestShortReorgDropFailureRemainsBestEffort(t *testing.T) {
 	}
 }
 
+func TestRestartReplaysPreviousNoticeAfterSingletonOnlyDrop(t *testing.T) {
+	c, m := newScanChecker(t, 10)
+	old := []types.BlockContext{scanBlock(11), scanBlock(12)}
+	publishScanBlocks(t, c, m, old, nil, 11)
+	previous := &types.BlockChangeNotification{NewBlocks: old}
+	initial := *c.latestOuterBlockChangeNotification
+	blocks := replayReplacementBlocks()
+	for _, b := range blocks {
+		m.set(t, c.blockValidationKey(&b), false)
+	}
+	c.lastWrittenBlockNumber = 12
+	version, singleton := &kafka.Writer{}, &kafka.Writer{}
+	c.outerVersionNewBlockWriter, c.outerSingletonNewBlockWriter = version, singleton
+	c.etcdLock = &EtcdLock{}
+	c.isOuterSingletonAlign = true
+	var singletonTail *types.OuterBlockChangeNotification
+	c.writeOuter = func(w *kafka.Writer, n *types.OuterBlockChangeNotification) error {
+		if w == version {
+			return errors.New("version fails before first drop")
+		}
+		copy := *n
+		singletonTail = &copy
+		return nil
+	}
+	reorg := &types.BlockChangeNotification{DropBlocks: old, NewBlocks: blocks}
+	if c.processNotice(reorg, nil, scanPosition(12)) || singletonTail == nil || !singletonTail.IsFork {
+		t.Fatal("expected singleton-only drop publication")
+	}
+	// A fresh process can receive the previous notification again after an
+	// asynchronous commit or an external offset reset. DB already has the reorg.
+	c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &initial, lastWrittenBlockNumber: 12, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
+	reopenForkScan(t, c)
+	c.readSingletonTail = func() (*types.OuterBlockChangeNotification, error) { return singletonTail, nil }
+	c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error {
+		return errors.New("previous notification must not republish blocks")
+	}
+	if _, err := c.publishedPrefix(previous, &initial); err == nil {
+		t.Fatal("expected previous canonical indexes to be replaced")
+	}
+	if !c.processNotice(previous, nil, scanPosition(11)) {
+		t.Fatal("previous completed notification blocked reorg replay")
+	}
+	if c.forkState.Pending == nil || c.forkState.Pending.Hash != blocks[1].Hash {
+		t.Fatal("previous replay cleared pending replacement")
+	}
+	c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { return nil }
+	if !c.processNotice(reorg, nil, scanPosition(12)) {
+		t.Fatal("unfinished reorg failed to resume")
+	}
+	if c.forkState.Pending != nil || c.latestOuterBlockChangeNotification.Hash != blocks[1].Hash {
+		t.Fatal("replacement publication did not complete")
+	}
+}
+
 func TestMatchingTopicTailsAlignWithoutHistoricalIndex(t *testing.T) {
 	c, _ := newScanChecker(t, 10)
 	if _, ok, err := db.DB.GetCanonicalHashByNum(10); err != nil || ok {

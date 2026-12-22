@@ -1393,7 +1393,9 @@ func (c *Checker) alignNoticeSingleton(n *types.BlockChangeNotification, tail *t
 	}
 	full, err := c.publishedPrefix(n, head)
 	if err != nil {
-		return true, err
+		// 重启可能先重放上一条已完成的通知，而 DB 已写入下一条 reorg 的新分支。
+		// 此时旧通知不再具备前缀恢复证据，交回通用对齐，避免阻塞后续 reorg 重放。
+		return false, nil
 	}
 	if len(full) != len(n.DropBlocks)+len(n.NewBlocks) {
 		return true, fmt.Errorf("version tail is not the completed notification")
