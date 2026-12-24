@@ -29,7 +29,7 @@ func replayReplacementBlocks() []types.BlockContext {
 }
 
 func TestReplaySwitchBackRestoresCanonical(t *testing.T) {
-	c, m := newScanChecker(t, 10)
+	c, m := newRewriteChecker(t, 10)
 	a := []types.BlockContext{scanBlock(11), scanBlock(12)}
 	publishScanBlocks(t, c, m, a, nil, 11)
 	b := replayReplacementBlocks()
@@ -73,7 +73,7 @@ func TestPartialPublicationResumesEveryBoundary(t *testing.T) {
 				for failAt := 0; failAt < count; failAt++ {
 					name := fmt.Sprintf("legacy=%v/reorg=%v/restart=%v/fail=%d", legacy, reorg, restart, failAt)
 					t.Run(name, func(t *testing.T) {
-						c, m := newScanChecker(t, 10)
+						c, m := newRewriteChecker(t, 10)
 						if legacy {
 							c.config.Version = ""
 							c.config.OuterVersionNewBlockTopic = ""
@@ -105,7 +105,7 @@ func TestPartialPublicationResumesEveryBoundary(t *testing.T) {
 						}
 						if restart {
 							// Fresh Checker and reopened Pebble: no currentNotice/delivered survives.
-							c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &outerTail, lastWrittenBlockNumber: 12, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }}
+							c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &outerTail, lastWrittenBlockNumber: 12, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }}
 							reopenForkScan(t, c)
 						}
 						c.writeOuter = func(_ *kafka.Writer, n *types.OuterBlockChangeNotification) error {
@@ -154,7 +154,7 @@ func TestPartialPublicationResumesEveryBoundary(t *testing.T) {
 func TestPartialReplayRejectsInvalidEvidence(t *testing.T) {
 	for _, kind := range []string{"parent", "height", "ancestor", "canonical", "chain", "duplicate"} {
 		t.Run(kind, func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			drops := []types.BlockContext{scanBlock(11), scanBlock(12)}
 			publishScanBlocks(t, c, m, drops, nil, 11)
 			blocks := replayReplacementBlocks()
@@ -192,7 +192,7 @@ func TestPartialReplayRejectsInvalidEvidence(t *testing.T) {
 func TestPartialPublicationKeepsDestinationsIndependent(t *testing.T) {
 	for _, failVersion := range []bool{true, false} {
 		t.Run(fmt.Sprintf("failVersion=%v", failVersion), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			old := []types.BlockContext{scanBlock(11), scanBlock(12)}
 			publishScanBlocks(t, c, m, old, nil, 11)
 			blocks := replayReplacementBlocks()
@@ -242,7 +242,7 @@ func TestRestartResumesEachTopicFromItsOwnTail(t *testing.T) {
 		for failAt := 0; failAt < count; failAt++ {
 			for _, failVersion := range []bool{false, true} {
 				t.Run(fmt.Sprintf("short=%v/fail=%d/version=%v", short, failAt, failVersion), func(t *testing.T) {
-					c, m := newScanChecker(t, 10)
+					c, m := newRewriteChecker(t, 10)
 					old := []types.BlockContext{scanBlock(11), scanBlock(12)}
 					publishScanBlocks(t, c, m, old, nil, 11)
 					blocks := replayReplacementBlocks()
@@ -278,7 +278,7 @@ func TestRestartResumesEachTopicFromItsOwnTail(t *testing.T) {
 						t.Fatal("expected failure")
 					}
 					// New leader starts unaligned and reads different persisted Kafka tails.
-					c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: tails[version], lastWrittenBlockNumber: blocks[len(blocks)-1].BlockNumber, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
+					c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: tails[version], lastWrittenBlockNumber: blocks[len(blocks)-1].BlockNumber, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
 					reopenForkScan(t, c)
 					// A cached old head must not hide a shorter replacement's recovery.
 					c.cachedOuterSingleBlockChangeNotification = &initial
@@ -340,7 +340,7 @@ func TestRestartResumesEachTopicFromItsOwnTail(t *testing.T) {
 func TestShortReorgTailFailureRemainsBestEffort(t *testing.T) {
 	for _, method := range []string{"GET", "PUT"} {
 		t.Run(method, func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			old := []types.BlockContext{scanBlock(11), scanBlock(12), scanBlock(13)}
 			publishScanBlocks(t, c, m, old, nil, 11)
 			blocks := replayReplacementBlocks()[:1]
@@ -389,7 +389,7 @@ func TestShortReorgTailFailureRemainsBestEffort(t *testing.T) {
 }
 
 func TestRestartReplaysPreviousNoticeAfterSingletonOnlyDrop(t *testing.T) {
-	c, m := newScanChecker(t, 10)
+	c, m := newRewriteChecker(t, 10)
 	old := []types.BlockContext{scanBlock(11), scanBlock(12)}
 	publishScanBlocks(t, c, m, old, nil, 11)
 	previous := &types.BlockChangeNotification{NewBlocks: old}
@@ -418,7 +418,7 @@ func TestRestartReplaysPreviousNoticeAfterSingletonOnlyDrop(t *testing.T) {
 	}
 	// A fresh process can receive the previous notification again after an
 	// asynchronous commit or an external offset reset. DB already has the reorg.
-	c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &initial, lastWrittenBlockNumber: 12, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
+	c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &initial, lastWrittenBlockNumber: 12, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, outerVersionNewBlockWriter: version, outerSingletonNewBlockWriter: singleton, etcdLock: &EtcdLock{}}
 	reopenForkScan(t, c)
 	c.readSingletonTail = func() (*types.OuterBlockChangeNotification, error) { return singletonTail, nil }
 	c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error {
@@ -443,7 +443,7 @@ func TestRestartReplaysPreviousNoticeAfterSingletonOnlyDrop(t *testing.T) {
 }
 
 func TestMatchingTopicTailsAlignWithoutHistoricalIndex(t *testing.T) {
-	c, _ := newScanChecker(t, 10)
+	c, _ := newRewriteChecker(t, 10)
 	if _, ok, err := db.DB.GetCanonicalHashByNum(10); err != nil || ok {
 		t.Fatal("expected rebuilt DB baseline without canonical index")
 	}
@@ -466,9 +466,17 @@ func TestMatchingTopicTailsAlignWithoutHistoricalIndex(t *testing.T) {
 }
 
 // Returning to a previously forked branch exercises both directions of the flag.
+// newRewriteChecker skips wall-clock backoff while preserving retry counts and cancellation.
+func newRewriteChecker(t *testing.T, baseline uint64) (*Checker, *memoryScanS3) {
+	t.Helper()
+	c, m := newScanChecker(t, baseline)
+	c.waitRetry = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	return c, m
+}
+
 func prepareHeightRewrite(t *testing.T, canonicalFirst, legacy bool) (*Checker, *memoryScanS3, *types.BlockChangeNotification) {
 	t.Helper()
-	c, m := newScanChecker(t, 10)
+	c, m := newRewriteChecker(t, 10)
 	if legacy {
 		c.config.Version = ""
 		c.config.OuterVersionNewBlockTopic = ""
@@ -589,7 +597,7 @@ func TestHeightRewriteRestartsAfterPartialS3Writes(t *testing.T) {
 					}
 				}
 				m.afterPut = nil
-				c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &tail, lastWrittenBlockNumber: 13, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }}
+				c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &tail, lastWrittenBlockNumber: 13, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }}
 				reopenForkScan(t, c)
 				if legacy {
 					c.scanRecentForkBlocks(context.Background())
@@ -636,14 +644,11 @@ func TestHeightRewritePUTFailureCanRetry(t *testing.T) {
 			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
 			before := dropRewriteFailures(t)
 			ok := c.processNotice(n, nil, scanPosition(13))
-			wantEvents := 6
-			if failCanonical {
-				wantEvents = 0
+			if ok || sent != 0 || c.forkState.Pending == nil {
+				t.Fatal("failed strict PUT changed publication boundary")
 			}
-			if ok == failCanonical || sent != wantEvents || (c.forkState.Pending != nil) != failCanonical {
-				t.Fatal("incorrect publication after failed PUT")
-			}
-			wantDelta := float64(1)
+
+			wantDelta := float64(2)
 			if failCanonical {
 				wantDelta = 0
 			}
@@ -843,17 +848,17 @@ func TestHeightRewriteDroppedReadFailureIsCounted(t *testing.T) {
 	}
 	sent := 0
 	c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
-	if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
-		t.Fatal("best-effort old-block read blocked publication")
+	if c.processNotice(n, nil, scanPosition(13)) || sent != 0 {
+		t.Fatal("listed old read failure published")
 	}
-	if delta := dropRewriteFailures(t) - before; delta != 2 {
-		t.Fatalf("drop failures delta=%v, want 2", delta)
+	if delta := dropRewriteFailures(t) - before; delta != 1 {
+		t.Fatalf("drop failures delta=%v, want 1", delta)
 	}
 	m.before = nil
 	if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
 		t.Fatal("retry failed")
 	}
-	if delta := dropRewriteFailures(t) - before; delta != 2 {
+	if delta := dropRewriteFailures(t) - before; delta != 1 {
 		t.Fatal("successful retry counted as failure")
 	}
 	if err := c.scanForkBlocksAtHeight(context.Background(), n.NewBlocks[0].BlockNumber); err != nil {
@@ -975,7 +980,7 @@ func TestReorgLengthsPreserveCanonicalAndPublicationOrder(t *testing.T) {
 			for _, legacy := range []bool{false, true} {
 				name := fmt.Sprintf("old=%d/new=%d/switchBack=%v/legacy=%v", lengths[0], lengths[1], back, legacy)
 				t.Run(name, func(t *testing.T) {
-					c, m := newScanChecker(t, 10)
+					c, m := newRewriteChecker(t, 10)
 					if legacy {
 						c.config.Version = ""
 						c.config.OuterVersionNewBlockTopic = ""
@@ -1045,7 +1050,7 @@ type scopeReadHTTPFunc func(*http.Request) (*http.Response, error)
 
 func (f scopeReadHTTPFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestReorgKnownDropFailuresDoNotBlock(t *testing.T) {
+func TestReorgFailureBoundariesMatchMain(t *testing.T) {
 	for _, lengths := range [][2]int{{2, 2}, {3, 2}, {2, 3}} {
 		for _, back := range []bool{false, true} {
 			for _, fault := range []string{"healthy", "missing", "unlisted-network", "unlisted-403", "unlisted-put", "listed-network"} {
@@ -1056,7 +1061,7 @@ func TestReorgKnownDropFailuresDoNotBlock(t *testing.T) {
 				}
 				name := fmt.Sprintf("old=%d/new=%d/switchBack=%v/%s", lengths[0], lengths[1], back, fault)
 				t.Run(name, func(t *testing.T) {
-					c, m := newScanChecker(t, 10)
+					c, m := newRewriteChecker(t, 10)
 					old := make([]types.BlockContext, lengths[0])
 					news := make([]types.BlockContext, lengths[1])
 					for i := range old {
@@ -1114,7 +1119,7 @@ func TestReorgKnownDropFailuresDoNotBlock(t *testing.T) {
 					sent := 0
 					c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
 					ok := c.processNotice(&types.BlockChangeNotification{DropBlocks: old, NewBlocks: news}, nil, scanPosition(12))
-					want := true
+					want := fault != "listed-network" && !(back && (fault == "unlisted-network" || fault == "unlisted-403" || fault == "unlisted-put"))
 					t.Logf("RESULT success=%v events=%d expected=%v", ok, sent, want)
 					if ok != want {
 						t.Fatalf("success=%v want %v", ok, want)

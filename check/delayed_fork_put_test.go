@@ -22,7 +22,7 @@ func (f finalReviewHTTP) Do(r *http.Request) (*http.Response, error) { return f(
 func TestPostPublishRepairsDelayedForkPUT(t *testing.T) {
 	for _, release := range []bool{false, true} {
 		t.Run(fmt.Sprintf("releaseDelayedPUT=%v", release), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			a := []types.BlockContext{scanBlock(11)}
 			b := replayReplacementBlocks()[:1]
 			publishScanBlocks(t, c, m, a, nil, 11)
@@ -93,7 +93,7 @@ func TestPrePublishRepairsDelayedCanonicalPUT(t *testing.T) {
 		for _, mode := range []string{"cached-true", "after-old-put"} {
 			for _, release := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/release=%v/restart=%v", mode, release, restart), func(t *testing.T) {
-					c, m := newScanChecker(t, 10)
+					c, m := newRewriteChecker(t, 10)
 					a := []types.BlockContext{scanBlock(11)}
 					b := replayReplacementBlocks()[:1]
 					publishScanBlocks(t, c, m, a, nil, 11)

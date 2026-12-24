@@ -50,7 +50,7 @@ func TestCanonicalFailureRepairsRemainingDropsBeforeRetry(t *testing.T) {
 			}
 			repairedBeforeRetry := m.isFork(t, laterOld)
 			if restart {
-				c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 13, checkReplicas: c.checkReplicas}
+				c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 13, checkReplicas: c.checkReplicas}
 				reopenForkScan(t, c)
 				c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; published = true; return nil }
 			}
@@ -177,7 +177,7 @@ func TestRemainingDropsRecoverAfterDBFailureOrAbruptStop(t *testing.T) {
 					t.Fatal("failed notice advanced publication")
 				}
 				if restart {
-					c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 13, checkReplicas: c.checkReplicas}
+					c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 13, checkReplicas: c.checkReplicas}
 					reopenForkScan(t, c)
 					c.writeOuter = writer
 				}
@@ -199,7 +199,7 @@ func TestRemainingDropsRecoverAfterDBFailureOrAbruptStop(t *testing.T) {
 	}
 }
 
-func TestListedDropReadRetryRemainsBestEffort(t *testing.T) {
+func TestListedDropReadRetryPreservesStrictFailure(t *testing.T) {
 	for _, persistent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("persistent=%v", persistent), func(t *testing.T) {
 			c, m, n := prepareHeightRewrite(t, true, false)
@@ -222,8 +222,9 @@ func TestListedDropReadRetryRemainsBestEffort(t *testing.T) {
 				return nil
 			}
 			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
-			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
-				t.Fatal("old read became a publication prerequisite")
+			ok := c.processNotice(n, nil, scanPosition(13))
+			if ok == persistent || sent != map[bool]int{false: 6, true: 0}[persistent] {
+				t.Fatal("listed old failure changed publication boundary")
 			}
 			want := 10
 			if persistent {
@@ -231,7 +232,7 @@ func TestListedDropReadRetryRemainsBestEffort(t *testing.T) {
 			}
 			wantFailures := float64(1)
 			if persistent {
-				wantFailures = 2
+				wantFailures = 1
 			}
 			if got := dropRewriteFailures(t) - beforeFailures; got != wantFailures {
 				t.Fatalf("drop failures=%v want %v", got, wantFailures)
@@ -241,6 +242,10 @@ func TestListedDropReadRetryRemainsBestEffort(t *testing.T) {
 			}
 			if m.isFork(t, old) == persistent {
 				t.Fatal("unexpected old repair result")
+			}
+			m.before = nil
+			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
+				t.Fatal("recovery failed")
 			}
 			next := scanBlock(14)
 			next.ParentHash = n.NewBlocks[2].Hash
@@ -349,7 +354,7 @@ func TestKnownDropRecheckKeepsLISTBoundary(t *testing.T) {
 	}
 }
 
-func TestKnownDropRecheckFailureRemainsBestEffort(t *testing.T) {
+func TestKnownDropRecheckFailureRetriesBeforePublication(t *testing.T) {
 	for _, fault := range []string{"GET", "PUT"} {
 		t.Run(fault, func(t *testing.T) {
 			c, m, n := prepareHeightRewrite(t, true, false)
@@ -386,8 +391,8 @@ func TestKnownDropRecheckFailureRemainsBestEffort(t *testing.T) {
 				return nil
 			}
 			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
-			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
-				t.Fatal("best-effort recheck became a publication prerequisite")
+			if c.processNotice(n, nil, scanPosition(13)) || sent != 0 {
+				t.Fatal("listed old failure published")
 			}
 			wantReads, wantPuts := 9, 1
 			if fault == "PUT" {
@@ -395,6 +400,10 @@ func TestKnownDropRecheckFailureRemainsBestEffort(t *testing.T) {
 			}
 			if reads != wantReads || puts != wantPuts {
 				t.Fatalf("GET/PUT=%d/%d want %d/%d", reads, puts, wantReads, wantPuts)
+			}
+			m.before = nil
+			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
+				t.Fatal("recovery failed")
 			}
 			next := scanBlock(14)
 			next.ParentHash = n.NewBlocks[2].Hash

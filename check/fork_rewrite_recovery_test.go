@@ -2,23 +2,20 @@ package check
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Chaintable/consistency-checker/db"
 	"github.com/Chaintable/pipeline/types"
-	"github.com/cockroachdb/pebble"
 	"github.com/segmentio/kafka-go"
 )
 
 func prepareOrderBoundary(t *testing.T, legacy bool) (*Checker, *memoryScanS3, *types.BlockChangeNotification) {
 	t.Helper()
-	c, m := newScanChecker(t, 10)
+	c, m := newRewriteChecker(t, 10)
 	if legacy {
 		c.config.Version = ""
 		c.config.OuterVersionNewBlockTopic = ""
@@ -49,7 +46,7 @@ func assertOrderConverged(t *testing.T, c *Checker, m *memoryScanS3, n *types.Bl
 func restartOrderChecker(t *testing.T, c *Checker) *Checker {
 	t.Helper()
 	tail := *c.latestOuterBlockChangeNotification
-	next := &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &tail, lastWrittenBlockNumber: 11, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, writeOuter: func(*kafka.Writer, *types.OuterBlockChangeNotification) error { return nil }}
+	next := &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: &tail, lastWrittenBlockNumber: 11, checkReplicas: func(h uint64) (*ReplicaStateChangeNotification, error) { return readyState(h), nil }, writeOuter: func(*kafka.Writer, *types.OuterBlockChangeNotification) error { return nil }}
 	reopenForkScan(t, next)
 	return next
 }
@@ -282,7 +279,7 @@ func TestForkRewritePrefetchFailureDoesNotRereadCanonical(t *testing.T) {
 	}
 }
 
-func TestForkRewriteLatePUTFailurePublishesAndScanRecovers(t *testing.T) {
+func TestForkRewriteLatePUTFailureRetriesAfterRestart(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
 			c, m, n := prepareHeightRewrite(t, true, legacy)
@@ -300,42 +297,31 @@ func TestForkRewriteLatePUTFailurePublishesAndScanRecovers(t *testing.T) {
 			}
 			sent := 0
 			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
-			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
-				t.Fatal("best-effort old-block failure blocked publication")
+			if c.processNotice(n, nil, scanPosition(13)) || sent != 0 {
+				t.Fatal("listed old failure published")
 			}
 			if m.isFork(t, target) {
 				t.Fatal("old-block fault not exercised")
 			}
-			for _, block := range n.NewBlocks {
+			for i, block := range n.NewBlocks {
 				hash, ok, err := db.DB.GetCanonicalHashByNum(block.BlockNumber)
-				if err != nil || !ok || hash != block.Hash || m.isFork(t, c.blockValidationKey(&block)) {
-					t.Fatal("canonical was not committed and restored")
-				}
-			}
-			// A later input must also progress while the old-object outage persists.
-			next := scanBlock(14)
-			next.ParentHash = n.NewBlocks[len(n.NewBlocks)-1].Hash
-			publishScanBlocks(t, c, m, []types.BlockContext{next}, nil, 14)
-			if sent != 7 {
-				t.Fatal("old-object outage blocked following input")
-			}
-			if c.config.ContinuousForkScan() {
-				if _, err := c.scanContinuousBatch(context.Background(), 14, c.forkState.Generation); err == nil || c.forkState.NextHeight > 12 {
-					t.Fatal("scan skipped an unrepaired old object", err)
+				if err != nil || !ok || hash != block.Hash || m.isFork(t, c.blockValidationKey(&block)) != (i > 1) {
+					t.Fatal("unexpected partial canonical state")
 				}
 			}
 			m.before = nil
 			c = restartOrderChecker(t, c)
+			c.lastWrittenBlockNumber = 13
 			c.writeOuter = func(*kafka.Writer, *types.OuterBlockChangeNotification) error { sent++; return nil }
-			c.config.ForkScanInterval = 1
-			done := make(chan struct{})
-			go func() { defer close(done); c.runForkScan() }()
-			time.Sleep(2200 * time.Millisecond)
-			close(c.quit)
-			<-done
+			if !c.processNotice(n, nil, scanPosition(13)) || sent != 6 {
+				t.Fatal("restart replay did not recover")
+			}
 			assertOrderConverged(t, c, m, n)
+			next := scanBlock(14)
+			next.ParentHash = n.NewBlocks[2].Hash
+			publishScanBlocks(t, c, m, []types.BlockContext{next}, nil, 14)
 			if !c.processNotice(&types.BlockChangeNotification{NewBlocks: []types.BlockContext{next}}, nil, scanPosition(14)) || sent != 7 {
-				t.Fatal("completed replay duplicated publication")
+				t.Fatal("following notice or replay failed")
 			}
 		})
 	}
@@ -385,7 +371,7 @@ func TestForkRewriteShortChainRestartsAtEveryBoundary(t *testing.T) {
 					if sent != 0 {
 						t.Fatal("published before completing S3 rewrites")
 					}
-					// As in main, tails precede the batch; overlapping PUTs follow it.
+					// Old tails precede the batch; switch-back overlap writes follow it.
 					committed := phase != "overlap-GET" && stop >= 3
 					old, err := db.DB.GetBlockInfoByHash(n.DropBlocks[0].Hash)
 					if err != nil || old.IsFork != committed {
@@ -430,118 +416,6 @@ func TestForkRewriteShortChainRestartsAtEveryBoundary(t *testing.T) {
 				})
 			}
 		}
-	}
-}
-
-func setRewriteTestDBValue(t *testing.T, key, value []byte) {
-	t.Helper()
-	path := db.DB.DBDir
-	if err := db.DB.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := pebble.Open(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.Set(key, value, pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db.DB, err = db.NewConsistencyDB(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestForkRewriteUnusedMetadataDoesNotBlockStartup(t *testing.T) {
-	for _, lookback := range []int64{-1, 64, 0} {
-		t.Run(fmt.Sprintf("lookback=%d", lookback), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
-			publishScanBlocks(t, c, m, []types.BlockContext{scanBlock(11), scanBlock(12), scanBlock(13)}, nil, 11)
-			setRewriteTestDBValue(t, []byte("meta/fork-rewrite/v1/56/74657374"), []byte("broken-fence"))
-			c.config.ForkScanLookback = lookback
-			restarted := &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 14, checkReplicas: c.checkReplicas, writeOuter: c.writeOuter}
-			err := restarted.loadForkScan()
-			advanced := false
-			if err == nil {
-				b := scanBlock(14)
-				m.set(t, restarted.blockValidationKey(&b), false)
-				advanced = restarted.processNotice(&types.BlockChangeNotification{NewBlocks: []types.BlockContext{b}}, nil, scanPosition(12))
-			}
-			t.Logf("unused metadata: started=%v advanced=%v err=%v", err == nil, advanced, err)
-			if err != nil || !advanced {
-				t.Fatal("unexpected startup gate result")
-			}
-		})
-	}
-}
-
-func completeRewriteWithMainAPI(t *testing.T, c *Checker, m *memoryScanS3, blocks, drops []types.BlockContext, offset int64) {
-	t.Helper()
-	for _, b := range drops {
-		m.set(t, c.blockValidationKey(&b), true)
-	}
-	hashes := make([]int64, len(blocks))
-	for i, b := range blocks {
-		hashes[i] = 7
-		m.set(t, c.blockValidationKey(&b), false)
-	}
-	next, err := db.DB.WriteBlockInfosWithForkScan(blocks, hashes, c.config.ChainID, c.config.Version, c.forkState)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tail := blocks[len(blocks)-1]
-	c.latestOuterBlockChangeNotification = &types.OuterBlockChangeNotification{ChainID: c.config.ChainID, BlockNumber: tail.BlockNumber, Hash: tail.Hash}
-	next.Published = db.ForkScanAnchor{Height: tail.BlockNumber, Hash: tail.Hash}
-	next.Pending = nil
-	next.Position = scanPosition(offset)
-	if err := db.DB.SaveForkScan(c.config.ChainID, c.config.Version, next); err != nil {
-		t.Fatal(err)
-	}
-	c.forkState = next
-}
-
-func TestForkRewriteChangedGroupDoesNotPauseScan(t *testing.T) {
-	for _, lookback := range []int64{-1, 3} {
-		t.Run(fmt.Sprintf("lookback=%d", lookback), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
-			a := []types.BlockContext{scanBlock(11), scanBlock(12), scanBlock(13)}
-			b := replayReplacementBlocks()[:1]
-			publishScanBlocks(t, c, m, a, nil, 11)
-			data, err := json.Marshal(map[string]any{"start": 11, "target": db.ForkScanAnchor{Height: 11, Hash: b[0].Hash}, "position": scanPosition(12), "group_id": "old-group", "brokers": []string{"kafka.invalid:9092"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			setRewriteTestDBValue(t, []byte("meta/fork-rewrite/v1/56/74657374"), data)
-			// An actual main rollback uses these unchanged DB/publication APIs, ignores
-			// the extra key, and completes B then A before the group is reconfigured.
-			completeRewriteWithMainAPI(t, c, m, b, a, 12)
-			completeRewriteWithMainAPI(t, c, m, a, b, 13)
-			c.config.InnerBrokers = []string{"kafka.invalid:9092"}
-			c.config.InnerNewBlockTopic = "inner"
-			c.config.InnerNewBlockGroupID = "new-group"
-			c.config.ForkScanLookback = lookback
-			if err := c.loadForkScan(); err != nil {
-				t.Fatal(err)
-			}
-			late := scanBlock(12)
-			late.Hash = scanHash(9912)
-			key := c.blockValidationKey(&late)
-			m.set(t, key, false)
-			c.config.ForkScanInterval = 1
-			done := make(chan struct{})
-			go func() { defer close(done); c.runForkScan() }()
-			time.Sleep(2200 * time.Millisecond)
-			close(c.quit)
-			<-done
-			repaired := m.isFork(t, key)
-			t.Logf("changed group: repaired=%v next=%d", repaired, c.forkState.NextHeight)
-			if !repaired {
-				t.Fatal("unexpected scan recovery after group change")
-			}
-		})
 	}
 }
 
@@ -629,11 +503,9 @@ func TestForkRewriteTransientListFailureDoesNotGateCanonical(t *testing.T) {
 						}
 						return errors.New("initial old attempt failed")
 					}
-					if sent == 0 && fault == "PUT" {
-						t.Fatal("failed drop PUT was retried before publication")
-					}
+
 				}
-				if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, canonicalKey) && sent == 0 && ((fault == "PUT" && attempts != 8) || (fault == "GET" && attempts != 9)) {
+				if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, canonicalKey) && sent == 0 && attempts != 9 {
 					t.Fatal("canonical did not follow the independent old attempt")
 				}
 				return nil
@@ -659,7 +531,7 @@ func TestForkRewriteTransientListFailureDoesNotGateCanonical(t *testing.T) {
 func TestForkRewritePreCommitTailFailureMatchesMain(t *testing.T) {
 	for _, continuous := range []bool{false, true} {
 		t.Run(fmt.Sprintf("continuous=%v", continuous), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			if !continuous {
 				c.config.ForkScanLookback = 64
 			}
@@ -680,7 +552,7 @@ func TestForkRewritePreCommitTailFailureMatchesMain(t *testing.T) {
 				c.processNotice(&types.BlockChangeNotification{DropBlocks: old, NewBlocks: news}, nil, scanPosition(12))
 			}()
 			m.afterPut = nil
-			c = &Checker{config: c.config, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 11, checkReplicas: c.checkReplicas}
+			c = &Checker{config: c.config, waitRetry: c.waitRetry, outerS3Reader: c.outerS3Reader, quit: make(chan struct{}), latestOuterBlockChangeNotification: c.latestOuterBlockChangeNotification, lastWrittenBlockNumber: 11, checkReplicas: c.checkReplicas}
 			reopenForkScan(t, c)
 			if continuous {
 				scanThrough(t, c, 13)

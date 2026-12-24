@@ -20,7 +20,7 @@ import (
 func TestPublishedRecheckCompletesHealthyLargeBatchLateFork(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			c.config.ForkScanLookback = 64
 			if legacy {
 				c.config.Version = ""
@@ -90,7 +90,7 @@ func TestPublishedRecheckCompletesHealthyLargeBatchLateFork(t *testing.T) {
 func TestPublishedRecheckCanonicalReadFailureIsBestEffort(t *testing.T) {
 	for _, initiallyFork := range []bool{false, true} {
 		t.Run(fmt.Sprintf("initiallyFork=%v", initiallyFork), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			block := scanBlock(11)
 			key := c.blockValidationKey(&block)
 			m.set(t, key, initiallyFork)
@@ -139,7 +139,7 @@ func TestPublishedRecheckCanonicalReadFailureIsBestEffort(t *testing.T) {
 func TestPublishedRecheckFailureAllowsFollowingNotice(t *testing.T) {
 	for _, fault := range []string{"LIST", "GET", "BODY", "PUT"} {
 		t.Run(fault, func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			block := scanBlock(11)
 			m.set(t, c.blockValidationKey(&block), false)
 			late := block
@@ -187,7 +187,7 @@ func TestPublishedRecheckFailureAllowsFollowingNotice(t *testing.T) {
 func TestCanonicalHintPreservesInitialSnapshot(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("PUT-fails=%v", fail), func(t *testing.T) {
-			c, m := newScanChecker(t, 10)
+			c, m := newRewriteChecker(t, 10)
 			block := scanBlock(11)
 			key := c.blockValidationKey(&block)
 			m.set(t, key, true)
