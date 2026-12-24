@@ -463,27 +463,34 @@ func (c *Checker) scanForkBlocksAtHeight(ctx context.Context, height uint64) err
 	return verify()
 }
 
-// Only PUTs hold c.Lock. verify is also called under that lock before each PUT.
+// PUTs hold c.Lock, as does verification immediately before each PUT.
+// Write failures are collected so remaining writes can be attempted while the plan is valid.
 func (c *Checker) executeForkScanPlan(ctx context.Context, height uint64, hash common.Hash, verify func() error) error {
 	plan, err := c.planForkRewritesCtx(ctx, types.BlockContext{BlockNumber: height, Hash: hash}, nil)
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, rw := range plan {
-		err := func() error {
-			c.Lock()
-			defer c.Unlock()
-			if err := verify(); err != nil {
-				return err
-			}
-			putCtx, stop := context.WithTimeout(ctx, forkScanWriteTimeout)
-			defer stop()
-			return c.rewriteValidationAtKeyCtx(putCtx, rw.key, rw.validation)
-		}()
+		c.Lock()
+		if err := verify(); err != nil {
+			c.Unlock()
+			return errors.Join(append(failures, err)...)
+		}
+		putCtx, stop := context.WithTimeout(ctx, forkScanWriteTimeout)
+		err := c.rewriteValidationAtKeyCtx(putCtx, rw.key, rw.validation)
+		stop()
+		c.Unlock()
 		if err != nil {
-			return err
+			// Continue only while the context and canonical verification permit it.
+			// Keep the error so the height is retried even if later writes succeed.
+			if rw.validation.IsFork && ctx.Err() == nil {
+				log.Printf("fork scan rewrite failed at height %d for %s: %v", height, rw.key, err)
+			}
+			failures = append(failures, fmt.Errorf("rewrite %s at height %d: %w", rw.key, height, err))
+			continue
 		}
 		metrics.ForkScanRewrites.Inc()
 	}
-	return ctx.Err()
+	return errors.Join(append(failures, ctx.Err())...)
 }
