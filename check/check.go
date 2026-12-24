@@ -621,8 +621,7 @@ func (c *Checker) rewriteValidationAtKeyWithRetry(s3Key string, blockNumber uint
 }
 
 // rewriteDropBlocks 将被drop的块的validation标记为fork。
-// 失败不阻塞Process：同高度的标记会被rewriteForkBlocksAtSameHeight和定期巡检兜底，
-// 这里重试后仍失败只计数告警。
+// 保留原有 best-effort 行为：失败计数告警，继续其他旧尾部，不阻塞新链头。
 func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
 	for _, block := range dropBlocks {
 		blockValidation, err := c.getRawValidationByKeyWithReTry(c.blockValidationKey(&block))
@@ -642,6 +641,67 @@ func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
 			log.Printf("rewrite drop block %s at height %d error %+v",
 				block.Hash.String(), block.BlockNumber, err)
 			metrics.DropBlockRewriteFailures.Inc()
+			continue
+		}
+	}
+}
+
+// prepareNoticeForkRewrites 在 DB 批次前处理旧尾部、准备已知 drop 的读取缓存。
+// 旧尾部在 DB 批次前尽力修复，避免后续严格检查失败时错过修复机会。
+// 正常情况下，同高度的 PUT 留到后续阶段连续执行；LIST 失败时仍尝试独立修复旧块。
+func (c *Checker) prepareNoticeForkRewrites(dropBlocks, newBlocks []types.BlockContext, prefetched []*blockPrefetch) {
+	if len(dropBlocks) == 0 {
+		return
+	}
+	for _, hint := range prefetched {
+		if hint.validationErr != nil {
+			// Attempt best-effort drop repairs before returning a known validation error.
+			c.rewriteDropBlocks(dropBlocks)
+			return
+		}
+	}
+	byHeight := make(map[uint64]int, len(newBlocks))
+	for i, block := range newBlocks {
+		byHeight[block.BlockNumber] = i
+	}
+	var tail []types.BlockContext
+	for _, block := range dropBlocks {
+		if _, ok := byHeight[block.BlockNumber]; !ok {
+			tail = append(tail, block)
+		}
+	}
+	c.rewriteDropBlocks(tail)
+	for _, block := range dropBlocks {
+		i, ok := byHeight[block.BlockNumber]
+		if !ok {
+			continue
+		}
+		hint := prefetched[i]
+		key := c.blockValidationKey(&block)
+		hint.dropKey = key
+		validation, err := c.getRawValidationByKeyWithReTry(key)
+		if err != nil {
+			log.Printf("read drop validation %s at height %d: %v", key, block.BlockNumber, err)
+			metrics.DropBlockRewriteFailures.Inc()
+			// A listed drop gets another best-effort read during the height check.
+			// A transient preparation error must not remove that repair opportunity.
+			continue
+		}
+		hint.dropValidation = validation
+		if hint.keysErr != nil || hint.keys == nil {
+			// A failed LIST must not prevent an independent attempt to repair the known drop.
+			// The strict height check retries LIST after the DB commit.
+			if !validation.IsFork {
+				rewritten := *validation
+				rewritten.IsFork = true
+				if err := c.rewriteBlockWithRetry(&block, &rewritten); err != nil {
+					log.Printf("rewrite drop %s at height %d: %v", key, block.BlockNumber, err)
+					metrics.DropBlockRewriteFailures.Inc()
+					hint.dropFailed = true
+				} else {
+					hint.dropValidation = &rewritten
+				}
+			}
 			continue
 		}
 	}
@@ -668,7 +728,13 @@ func (c *Checker) rewriteForkBlocksAtSameHeight(newBlocks []types.BlockContext, 
 				return fmt.Errorf("rewrite fork blocks at height %d did not converge, canonical hash %s",
 					block.BlockNumber, block.Hash.String())
 			}
-			hint = nil
+			// Retry fresh S3 state, retaining only this notice's best-effort drop
+			// identity. Post-publication checks and scans do not use this exemption.
+			if hint != nil && hint.dropKey != "" {
+				hint = &blockPrefetch{dropKey: hint.dropKey, dropFailed: hint.dropFailed}
+			} else {
+				hint = nil
+			}
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
@@ -680,9 +746,10 @@ type forkRewrite struct {
 	key        string
 	hash       string
 	validation *types.BlockValidation
+	drop       *blockPrefetch
 }
 
-// planForkRewrites 只读地计算某高度上需要改写的 fork 标记：非 canonical 的对象应为 IsFork=true，
+// planForkRewrites 读取 S3 并计算某高度上需要改写的 fork 标记：非 canonical 的对象应为 IsFork=true，
 // canonical 应为 IsFork=false。不持有 c.Lock，可在巡检里与消息处理并发执行。
 // hint 提供预取的 key 列表与 canonical validation：keys 为空时重新 LIST；预取列表里没有 canonical
 // （对象可能刚上传）时也会重新 LIST 一次再判定。
@@ -723,7 +790,16 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 		}
 	}
 
+	// 已知旧块的独立改写不依赖 LIST，但仅为实际列出的对象补做读取。
+	if hint != nil && hint.dropKey != "" && !hint.dropFailed && hint.dropValidation != nil && !hint.dropValidation.IsFork {
+		hint.dropReadPending = slices.Contains(keys, hint.dropKey)
+		if !hint.dropReadPending {
+			keys = append(keys, hint.dropKey)
+		}
+	}
+
 	var plan []forkRewrite
+	var canonicalRewrites []forkRewrite
 	canonicalFound := false
 	for _, key := range keys {
 		existingHashStr, ok := c.blockValidationHashFromKey(key)
@@ -731,18 +807,36 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 			continue
 		}
 		isCanonical := strings.EqualFold(existingHashStr, canonicalHash)
+		if !isCanonical && hint != nil && key == hint.dropKey && hint.dropFailed {
+			continue
+		}
 		var validation *types.BlockValidation
 		if isCanonical {
 			canonicalFound = true
 			validation = canonicalValidation
 		}
+		if !isCanonical && hint != nil && key == hint.dropKey && hint.dropValidation != nil && !hint.dropValidation.IsFork {
+			validation = hint.dropValidation
+		}
 		if validation == nil {
+			if !isCanonical && hint != nil && key == hint.dropKey {
+				hint.dropReadPending = false
+			}
 			var err error
 			validation, err = c.getRawValidationByKeyWithReTryCtx(ctx, key)
 			if err != nil {
+				if !isCanonical && hint != nil && key == hint.dropKey {
+					log.Printf("read drop validation %s at height %d: %v", key, block.BlockNumber, err)
+					metrics.DropBlockRewriteFailures.Inc()
+					hint.dropFailed = true
+					continue
+				}
 				return nil, fmt.Errorf("get block validation error at height %d, hash %s: %w",
 					block.BlockNumber, existingHashStr, err)
 			}
+		}
+		if !isCanonical && hint != nil && key == hint.dropKey {
+			hint.dropValidation = validation
 		}
 		shouldFork := !isCanonical
 		if validation.IsFork == shouldFork {
@@ -750,22 +844,60 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 		}
 		rewritten := *validation
 		rewritten.IsFork = shouldFork
-		plan = append(plan, forkRewrite{key: key, hash: existingHashStr, validation: &rewritten})
+		rw := forkRewrite{key: key, hash: existingHashStr, validation: &rewritten}
+		if hint != nil && key == hint.dropKey && !isCanonical {
+			rw.drop = hint
+		}
+		if isCanonical {
+			canonicalRewrites = append(canonicalRewrites, rw)
+		} else {
+			plan = append(plan, rw)
+		}
 	}
 	if !canonicalFound {
 		return nil, fmt.Errorf("canonical block %s at height %d not found in S3",
 			canonicalHash, block.BlockNumber)
 	}
+	// 先尝试非 canonical 的 true，再恢复 canonical false。已知 drop 失败不阻塞后者。
+	plan = append(plan, canonicalRewrites...)
 	return plan, nil
 }
 
-// applyForkRewrites 执行 planForkRewrites 得到的改写。
+// finishUnattemptedDrops 在失败退出前，利用已读取的数据尽力修复尚未尝试的旧块。
+func (c *Checker) finishUnattemptedDrops(blocks []types.BlockContext, hints []*blockPrefetch) {
+	for i, hint := range hints {
+		if hint == nil || hint.dropAttempted || hint.dropFailed || hint.dropValidation == nil || hint.dropValidation.IsFork {
+			continue
+		}
+		validation := *hint.dropValidation
+		validation.IsFork = true
+		if err := c.rewriteValidationAtKeyWithRetry(hint.dropKey, blocks[i].BlockNumber, "", &validation); err != nil {
+			log.Printf("rewrite remaining drop %s: %v", hint.dropKey, err)
+			metrics.DropBlockRewriteFailures.Inc()
+			hint.dropFailed = true
+			continue
+		}
+		hint.dropValidation = &validation
+	}
+}
+
+// applyForkRewrites 执行同高度的 validation 改写计划。
 func (c *Checker) applyForkRewrites(block types.BlockContext, plan []forkRewrite) error {
 	canonicalHash := block.Hash.String()
 	for _, rw := range plan {
+		if rw.drop != nil {
+			rw.drop.dropAttempted = true
+		}
 		if err := c.rewriteValidationAtKeyWithRetry(rw.key, block.BlockNumber, rw.hash, rw.validation); err != nil {
-			return fmt.Errorf("rewrite block %s at height %d error: %w",
-				rw.hash, block.BlockNumber, err)
+			if rw.drop != nil {
+				log.Printf("rewrite drop %s at height %d: %v", rw.key, block.BlockNumber, err)
+				metrics.DropBlockRewriteFailures.Inc()
+				rw.drop.dropFailed = true
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("rewrite block %s at height %d error: %w", rw.hash, block.BlockNumber, err)
+			}
 		}
 		if rw.validation.IsFork {
 			log.Printf("found fork block at height %d: existing hash %s, new canonical hash %s",
@@ -780,8 +912,35 @@ func (c *Checker) applyForkRewrites(block types.BlockContext, plan []forkRewrite
 	return nil
 }
 
+// recheckKnownDrop 补上因复用 false 缓存而推迟的已列出旧块读取。
+// 在成对写入尝试后执行，不在两个 PUT 之间插入请求。读取或补写失败均为 best-effort。
+// 返回 true 表示读到迟到的 false 后已成功补写，需要继续检查该高度是否收敛。
+func (c *Checker) recheckKnownDrop(block types.BlockContext, hint *blockPrefetch) bool {
+	if hint == nil || !hint.dropReadPending || !hint.dropAttempted || hint.dropFailed {
+		return false
+	}
+	hint.dropReadPending = false
+	validation, err := c.getRawValidationByKeyWithReTry(hint.dropKey)
+	if err != nil {
+		log.Printf("recheck drop %s at height %d: %v", hint.dropKey, block.BlockNumber, err)
+		metrics.DropBlockRewriteFailures.Inc()
+		hint.dropFailed = true
+		return false
+	}
+	hint.dropValidation = validation
+	if validation.IsFork {
+		return false
+	}
+	rewritten := *validation
+	rewritten.IsFork = true
+	hash, _ := c.blockValidationHashFromKey(hint.dropKey)
+	err = c.applyForkRewrites(block, []forkRewrite{{key: hint.dropKey, hash: hash, validation: &rewritten, drop: hint}})
+	return err == nil && !hint.dropFailed
+}
+
 // rewriteForkBlocksAtHeight 检查并改写某高度的 fork 标记，返回 done=true 表示无需改写（已收敛）。
 func (c *Checker) rewriteForkBlocksAtHeight(block types.BlockContext, hint *blockPrefetch) (bool, error) {
+	cachedDrop := hint != nil && hint.dropValidation != nil && !hint.dropValidation.IsFork
 	plan, err := c.planForkRewrites(block, hint)
 	if err != nil {
 		return false, err
@@ -789,7 +948,18 @@ func (c *Checker) rewriteForkBlocksAtHeight(block types.BlockContext, hint *bloc
 	if len(plan) == 0 {
 		return true, nil
 	}
-	return false, c.applyForkRewrites(block, plan)
+	err = c.applyForkRewrites(block, plan)
+	repairedDrop := c.recheckKnownDrop(block, hint)
+	if err != nil {
+		return false, err
+	}
+	// 缓存为 false 的旧块已完成独立改写和必要读取，且 canonical 原本正确时，
+	// 不额外引入 LIST。若读取发现迟到写入并补写成功，则继续检查收敛。
+	if hint != nil && len(plan) == 1 && plan[0].key == hint.dropKey && plan[0].validation.IsFork &&
+		(hint.dropFailed || cachedDrop && !repairedDrop) {
+		return true, nil
+	}
+	return false, nil
 }
 
 type ReplicaStateChangeNotification struct {
@@ -1033,10 +1203,15 @@ func (c *Checker) WriteReplicaStateChangeToEtcd(writer *clientv3.Client, replica
 
 // blockPrefetch 是单个新块在等副本期间预取到的 S3 数据。
 type blockPrefetch struct {
-	validation    *types.BlockValidation
-	validationErr error
-	keys          []string
-	keysErr       error
+	validation      *types.BlockValidation
+	validationErr   error
+	keys            []string
+	keysErr         error
+	dropKey         string
+	dropValidation  *types.BlockValidation
+	dropFailed      bool
+	dropAttempted   bool
+	dropReadPending bool
 }
 
 type prefetchResult struct {
@@ -1312,18 +1487,20 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	}
 	prefetched.wait()
 
-	// 3. 重写fork block
-	c.rewriteDropBlocks(dropBlocks)
+	// 3. 在 DB 批次前尽力修复旧尾部，并准备已知 drop 的读取缓存。
+	c.prepareNoticeForkRewrites(dropBlocks, newBlocks, prefetched.blocks)
 
-	// 4. 写入db
+	// 4. 原子更新 canonical 索引与 scan 的 Pending/rewind。
 	if !c.writeBlockInfoToDB(newBlocks, prefetched.blocks) {
 		log.Printf("write block info to db error")
+		c.finishUnattemptedDrops(newBlocks, prefetched.blocks)
 		return false
 	}
 
-	// 5. 检查并重写S3中相同高度但不同hash的BlockValidation，标记IsFork=true
+	// 5. 按高度尝试改写 S3：先尝试旧块 true，再恢复 canonical false。
 	if err := c.rewriteForkBlocksAtSameHeight(newBlocks, prefetched.blocks); err != nil {
 		log.Printf("rewrite fork blocks at same height error %+v", err)
+		c.finishUnattemptedDrops(newBlocks, prefetched.blocks)
 		return false
 	}
 
@@ -1358,7 +1535,8 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	// 9. 通知已发出，再用一次新鲜的 LIST 复核同高度的 fork 标记：预取的列表是 Process 开头的
 	//    快照，等副本期间刚上传的同高度对象不在其中。这一步不在发布的关键路径上，
 	//    失败只记录，周期巡检兜底。
-	//    复用预取到的 canonical validation、但强制重新 LIST（hint 里 keys 置空即会重新列举）。
+	//    复用通知开始时的 canonical validation，并重新 LIST。初始标记为 true 的 canonical
+	//    在发布后再次写 false，以保留对期间迟到的 true 写入的修复机会。
 	fresh := make([]*blockPrefetch, len(prefetched.blocks))
 	for i, pf := range prefetched.blocks {
 		fresh[i] = &blockPrefetch{validation: pf.validation, validationErr: pf.validationErr}
