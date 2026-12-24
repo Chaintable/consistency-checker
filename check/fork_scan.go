@@ -469,21 +469,24 @@ func (c *Checker) executeForkScanPlan(ctx context.Context, height uint64, hash c
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, rw := range plan {
-		err := func() error {
-			c.Lock()
-			defer c.Unlock()
-			if err := verify(); err != nil {
-				return err
-			}
-			putCtx, stop := context.WithTimeout(ctx, forkScanWriteTimeout)
-			defer stop()
-			return c.rewriteValidationAtKeyCtx(putCtx, rw.key, rw.validation)
-		}()
+		c.Lock()
+		if err := verify(); err != nil {
+			c.Unlock()
+			return errors.Join(append(failures, err)...)
+		}
+		putCtx, stop := context.WithTimeout(ctx, forkScanWriteTimeout)
+		err := c.rewriteValidationAtKeyCtx(putCtx, rw.key, rw.validation)
+		stop()
+		c.Unlock()
 		if err != nil {
-			return err
+			// A failed PUT must not prevent restoring canonical. The next write
+			// still requires a live context and a fresh canonical verification.
+			failures = append(failures, fmt.Errorf("rewrite %s at height %d: %w", rw.key, height, err))
+			continue
 		}
 		metrics.ForkScanRewrites.Inc()
 	}
-	return ctx.Err()
+	return errors.Join(append(failures, ctx.Err())...)
 }

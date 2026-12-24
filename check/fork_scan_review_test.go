@@ -17,6 +17,76 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
+func TestForkScanAttemptsCanonicalAfterFailedForkWrite(t *testing.T) {
+	c, m := newScanChecker(t, 10)
+	block := scanBlock(11)
+	publishScanBlocks(t, c, m, []types.BlockContext{block}, nil, 11)
+	canonical := c.blockValidationKey(&block)
+	fork := types.BlockContext{BlockNumber: 11, Hash: common.HexToHash("0xff")}
+	forkKey := c.blockValidationKey(&fork)
+	m.set(t, canonical, true)
+	m.set(t, forkKey, false)
+	fail := true
+	m.before = func(r *http.Request) error {
+		if fail && r.Method == "PUT" && strings.HasSuffix(r.URL.Path, forkKey) {
+			return errors.New("fork PUT failed")
+		}
+		return nil
+	}
+	_, err := c.scanContinuousBatch(context.Background(), 11, c.forkState.Generation)
+	if err == nil || c.forkState.NextHeight != 11 || m.isFork(t, canonical) || m.isFork(t, forkKey) {
+		t.Fatalf("failed scan: err=%v next=%d", err, c.forkState.NextHeight)
+	}
+	fail = false
+	scanThrough(t, c, 11)
+	if c.forkState.NextHeight != 12 || !m.isFork(t, forkKey) || m.isFork(t, canonical) {
+		t.Fatal("scan did not recover the failed height")
+	}
+}
+
+func TestForkScanStopsBeforeNextWriteWhenInvalidated(t *testing.T) {
+	for _, cancelContext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelContext), func(t *testing.T) {
+			c, m := newScanChecker(t, 10)
+			block := scanBlock(11)
+			canonical := c.blockValidationKey(&block)
+			fork := types.BlockContext{BlockNumber: 11, Hash: common.HexToHash("0xff")}
+			forkKey := c.blockValidationKey(&fork)
+			m.set(t, canonical, true)
+			m.set(t, forkKey, false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			failed := false
+			m.before = func(r *http.Request) error {
+				if r.Method == "PUT" && strings.HasSuffix(r.URL.Path, forkKey) {
+					failed = true
+					if cancelContext {
+						cancel()
+					}
+					return errors.New("fork PUT failed")
+				}
+				return nil
+			}
+			err := c.executeForkScanPlan(ctx, 11, block.Hash, func() error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if failed {
+					return errScanStale
+				}
+				return nil
+			})
+			want := errScanStale
+			if cancelContext {
+				want = context.Canceled
+			}
+			if !failed || !errors.Is(err, want) || !m.isFork(t, canonical) {
+				t.Fatalf("invalidated scan: failed=%v err=%v", failed, err)
+			}
+		})
+	}
+}
+
 func TestForkScanTipReorgPreservesMatureBacklog(t *testing.T) {
 	c, m := newScanChecker(t, 100)
 	var blocks []types.BlockContext
