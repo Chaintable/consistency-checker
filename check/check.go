@@ -633,8 +633,8 @@ func (c *Checker) rewriteValidationAtKeyWithRetry(s3Key string, blockNumber uint
 	})
 }
 
-// rewriteDropBlocks 将被drop的块的validation标记为fork。
-// 独立尝试为 best-effort。失败计数并继续，其后的严格检查决定消息最终结果。
+// rewriteDropBlocks 独立尝试将 drop 块标记为 fork。失败时记录并继续处理其余块。
+// 已列出的同高度对象仍由后续检查决定消息是否可以发布。
 func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
 	for _, block := range dropBlocks {
 		if c.stopped() {
@@ -662,8 +662,8 @@ func (c *Checker) rewriteDropBlocks(dropBlocks []types.BlockContext) {
 	}
 }
 
-// prepareNoticeForkRewrites 提前处理旧尾部和无需恢复 canonical 标记的高度。
-// 需要把 canonical 从 true 恢复为 false 的高度，仅准备旧块快照以便成对写入。
+// prepareNoticeForkRewrites 提前尝试修复旧尾部及无需恢复 canonical 标记的高度。
+// canonical 需要从 true 恢复为 false 且预取列表可用时，保留旧块快照供成对写入。
 func (c *Checker) prepareNoticeForkRewrites(dropBlocks, newBlocks []types.BlockContext, prefetched []*blockPrefetch) {
 	if len(dropBlocks) == 0 {
 		return
@@ -855,7 +855,7 @@ func (c *Checker) planForkRewritesCtx(ctx context.Context, block types.BlockCont
 	if !canonicalFound {
 		return nil, fmt.Errorf("canonical block %s at height %d not found in S3", canonicalHash, block.BlockNumber)
 	}
-	// 先尝试非 canonical 的 true，再尝试 canonical false。写入失败不阻止后续尝试，最终汇总错误。
+	// 先尝试非 canonical 的 true，再尝试 canonical false。严格写入错误由执行阶段汇总返回。
 	plan = append(plan, canonicalRewrites...)
 	return plan, nil
 }
@@ -880,7 +880,8 @@ func (c *Checker) finishUnattemptedDrops(blocks []types.BlockContext, hints []*b
 	}
 }
 
-// applyForkRewrites 执行同高度的 validation 改写计划。
+// applyForkRewrites 按计划尝试写入，单次失败不跳过后续写入。
+// 独立旧块尝试为 best-effort，其他写入失败会汇总返回。
 func (c *Checker) applyForkRewrites(block types.BlockContext, plan []forkRewrite) error {
 	var failures []error
 	for _, rw := range plan {
@@ -898,6 +899,9 @@ func (c *Checker) applyForkRewrites(block types.BlockContext, plan []forkRewrite
 			if rw.bestEffort && !c.stopped() {
 				log.Printf("best-effort drop rewrite: %v", wrapped)
 			} else {
+				if rw.validation.IsFork {
+				log.Printf("fork rewrite failed: %v", wrapped)
+				}
 				failures = append(failures, wrapped)
 			}
 			continue
@@ -1529,8 +1533,8 @@ func (c *Checker) processNotice(blockNotice *types.BlockChangeNotification, bloc
 	metrics.ProcessPublishDuration.Observe(time.Since(start).Seconds())
 
 	// 9. 通知已发出，再用一次新鲜的 LIST 复核同高度的 fork 标记：预取的列表是 Process 开头的
-	//    快照，等副本期间刚上传的同高度对象不在其中。这一步不在发布的关键路径上，
-	//    失败只记录，周期巡检兜底。
+	//    快照，等副本期间刚上传的同高度对象不在其中。复核在通知发布后同步执行，
+	//    失败只记录，后续检查和巡检仍有修复机会。
 	//    复用通知开始时的 canonical validation，并重新 LIST。初始标记为 true 的 canonical
 	//    在发布后再次写 false，以保留对期间迟到的 true 写入的修复机会。
 	fresh := make([]*blockPrefetch, len(prefetched.blocks))
