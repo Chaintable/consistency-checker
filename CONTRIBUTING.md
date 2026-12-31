@@ -12,7 +12,7 @@ Contributions should prioritize correctness, determinism, and reliability under 
 
 ### Requirements
 
-* Go 1.22+
+* Go 1.26+
 * git
 * golangci-lint
 
@@ -126,16 +126,10 @@ go test ./...
 * **Unit tests**: default, no external dependencies
 * **Integration tests**: require Kafka / etcd / S3
 
-Mark integration tests with build tags:
-
-```go
-//go:build integration
-```
-
-Run integration tests manually:
+Integration tests are skipped by default and enabled with an environment variable. The existing S3 test (`check/getversionblock_it_test.go`) needs AWS credentials with read access to the bucket named in the test:
 
 ```bash
-go test -tags=integration ./...
+CHECKER_S3_IT=1 go test -run TestGetVersionBlockByHashIT ./check
 ```
 
 ---

@@ -9,6 +9,7 @@ Inner Kafka (BlockChangeNotification)
   -> Message validation & deduplication
   -> Poll replica nodes until ready_ratio threshold met
   -> Fetch validation hashes from S3
+  -> Mark dropped blocks as fork in S3
   -> Write to Pebble DB with fork detection
   -> Mark same-height fork blocks in S3
   -> Publish to Outer Kafka (drop blocks + new blocks)
@@ -27,16 +28,23 @@ The system supports **Version Mode** and **Legacy Mode**, determined by `version
 | Package | Responsibility |
 |---------|---------------|
 | `check/check.go` | Core checker: message processing, node polling, S3 I/O, Kafka publishing, etcd state sync |
+| `check/fork_scan.go`, `check/fork_scan_batch.go` | Periodic fork-mark scan: recent-height window and persistent continuous mode |
 | `check/etcd_lock.go` | Distributed lock: etcd lease-based leader election with watchdog auto-renewal |
 | `nodes/map.go` | Global NodeMap: real-time node list sync via etcd watch |
 | `nodes/node.go` | Node health check: JSON-RPC `eth_blockNumber`, state classification (latest/delayed/offline) |
 | `db/consistency.go` | Pebble DB wrapper: dual index (`h{hash}` -> BlockInfo, `n{number}` -> hash), RLP encoding |
+| `db/fork_scan.go` | Continuous scan progress stored in Pebble DB |
 | `cmd/checker/server.go` | HTTP server: JSON-RPC 2.0 API + Prometheus `/metrics` endpoint |
 | `config/config.go` | YAML config loading with defaults |
+| `metrics/metrics.go` | Prometheus metric definitions |
+
+### Node Registration and State
+
+leafage-evm registers itself in etcd after it catches up with the chain head, under `{chainID}/nodes/{ip}_{port}` (`{chainID}/{version}/nodes/{ip}_{port}` in version mode), with an initial `stateType` of `2`. The checker polls each registered node's height and maintains `stateType`: `1` reached the target height, `2` behind, `3` offline. State changes are written to etcd in rounds where `ready_ratio` is met. A node that is offline and has no etcd lease has its key deleted.
 
 ## Prerequisites
 
-- Go 1.23+
+- Go 1.26+
 - Kafka brokers (inner for consuming, outer for producing)
 - etcd cluster (v3)
 - AWS S3 bucket access
@@ -53,7 +61,7 @@ go build -o checker cmd/checker/*.go
 ### Configure
 
 ```bash
-cp config.yml my-config.yml
+cp deploy/config/config.yml my-config.yml
 # Edit my-config.yml with your environment settings
 ```
 
@@ -125,7 +133,7 @@ Recovery follows these rules:
 - With a retained DB, startup recovery recognizes a skipped inner range only when the incoming offset has a gap relative to the saved position in the same topic/partition, the startup outer anchor differs from the saved published anchor, and the incoming notification passes the existing continuity or published-tail replay check. It then uses that startup outer anchor as the new baseline and logs the evidence. This is deliberately limited: missing position evidence, a changed partition/topic, or an offset gap alone cannot identify every external group reset. An unaligned main flow keeps retrying; a missing canonical height stalls the scan. Neither case silently jumps to latest.
 - Read errors, corrupt metadata, S3 failures, and individual index holes never create a new baseline. Corrupt/unreadable cursor state fails startup. The checker does not delete local data or reset Kafka offsets automatically.
 
-Monitor `fork_scan_backlog` after enabling continuous mode to confirm that scan throughput keeps up with the target chain. The guarantee is one delayed check for each covered height. Objects uploaded or overwritten after that height's successful scan (for example, days later) may remain undetected; continuous mode does not repeatedly rescan all history. Known reorgs can revisit heights even below the initial baseline. `fork_scan_interval_sec <= 0` disables all scan modes, and an explicit `fork_scan_lookback: 0` also disables scanning. New binaries accept old configurations; old binaries cannot parse `-1`, so change it back to a positive value when rolling back the image.
+Monitor `pipeline_fork_scan_backlog` after enabling continuous mode to confirm that scan throughput keeps up with the target chain. The guarantee is one delayed check for each covered height. Objects uploaded or overwritten after that height's successful scan (for example, days later) may remain undetected; continuous mode does not repeatedly rescan all history. Known reorgs can revisit heights even below the initial baseline. `fork_scan_interval_sec <= 0` disables all scan modes, and an explicit `fork_scan_lookback: 0` also disables scanning. New binaries accept old configurations; old binaries cannot parse `-1`, so change it back to a positive value when rolling back the image.
 
 ## API
 
@@ -200,8 +208,8 @@ Prometheus metrics at `GET /metrics`:
 | Metric | Type | Description |
 |--------|------|-------------|
 | `pipeline_node_info` | Gauge | Node/role information (labels: `chain_id`, `role`) |
-| `pipeline_block_num` | Gauge | Latest pushed block number |
-| `pipeline_block_time` | Gauge | Latest pushed block timestamp |
+| `pipeline_block_num` | Gauge | Number of the latest block being pushed; updated just before the outer Kafka write, so it does not confirm that the write succeeded |
+| `pipeline_block_time` | Gauge | Timestamp of the latest block being pushed; updated together with `pipeline_block_num` |
 | `pipeline_replica_ready_wait_seconds` | Histogram | Time spent waiting for enough replicas to reach the notified height |
 | `pipeline_replica_ready_timeouts_total` | Counter | Times replicas did not reach the height within `check_timeout_ms` |
 | `pipeline_process_publish_seconds` | Histogram | Time from starting to process an inner notification to all outer notices being written |

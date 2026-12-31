@@ -26,7 +26,7 @@ deploy/
 - Docker and Docker Compose
 - Network connectivity to Kafka / etcd / S3 / replica nodes
 - Local disk space for Pebble DB data persistence
-- AWS credentials configured (environment variables, IAM Role, or `~/.aws/credentials`)
+- AWS credentials available inside the container: an IAM role, or environment variables / a mounted `~/.aws` directory added to compose.yml
 
 ## Configuration
 
@@ -66,6 +66,8 @@ version: "v1"                                    # Version identifier
 outer_version_new_block_topic: "pipeline_1_v1"   # Version topic
 ```
 
+The instance becomes leader only when the etcd key `{chainID}/version` equals `version`, for example `etcdctl put 1/version v1`. nodex-proxy routes traffic by the same key, so set it after the replicas of that version have registered.
+
 **Tunable fields:**
 
 ```yaml
@@ -75,6 +77,8 @@ check_interval_ms: 20        # Replica polling interval (ms)
 check_timeout_ms: 2000       # Max wait for replicas to reach the notified height (ms)
 rpc_node_timeout_ms: 5000    # Per-node RPC timeout (ms); increase for high-latency networks
 etcd_lock_ttl: 20            # Distributed lock TTL (seconds); version mode only
+fork_scan_interval_sec: 60   # Fork-mark scan interval (seconds); <=0 disables scanning
+fork_scan_lookback: 64       # >0: latest N heights; 0: disabled; -1: persistent continuous scan
 ```
 
 ### 2. Modify compose.yml (if needed)
@@ -84,7 +88,7 @@ The default compose.yml uses `host` network mode with data mounted at `/data/con
 ```yaml
 services:
   consistency-checkerx:
-    image: 294354037686.dkr.ecr.ap-northeast-1.amazonaws.com/consistency-checkerx:latest
+    image: public.ecr.aws/b2h7a5c4/chaintable/consistency-checkerx:v1.4.0
     network_mode: "host"
     container_name: consistency-eth
     volumes:
@@ -95,7 +99,7 @@ services:
 
 Adjust as needed:
 
-- **Image tag**: Replace `latest` with a specific version (e.g., `amd64-v1.0.0`)
+- **Image tag**: Use a specific release version (e.g., `v1.4.0`)
 - **Data path**: Change `/data/consistency-eth` to your actual persistent storage directory
 - **Container name**: Use unique names for multi-chain deployments (e.g., `consistency-bsc`)
 - **Port**: In `host` network mode the service binds directly to the `listen` port; ensure no conflicts
@@ -143,22 +147,23 @@ docker compose down
 
 ## CI/CD Image Builds
 
-Images are built and pushed to AWS ECR automatically via GitHub Actions:
+Images are built by GitHub Actions and published to public ECR as multi-arch images (amd64 and arm64):
 
-| Trigger | Image Tag Format | Workflow |
-|---------|-----------------|----------|
-| PR to main | `amd64-{commit-sha}` | `.github/workflows/build.debank.yml` |
-| Release created | `amd64-{tag}` | `.github/workflows/release.debank.yml` |
+| Trigger | Image Tag | Workflow |
+|---------|-----------|----------|
+| PR to main | Build only, not pushed | `.github/workflows/build.yml` |
+| Push to main, or manual run on main | `{commit-sha}` (first 8 characters) | `.github/workflows/release.yml` |
+| Release published (`v*` tag) | `{tag}` and `latest` | `.github/workflows/release.yml` |
 
-ECR registry: `294354037686.dkr.ecr.ap-northeast-1.amazonaws.com/consistency-checkerx`
+Single-arch images are also available with an `-amd64` or `-arm64` suffix, for example `v1.4.0-amd64`.
+
+Image repository: `public.ecr.aws/b2h7a5c4/chaintable/consistency-checkerx`
 
 Manual image build:
 
 ```bash
 # Run from project root
-docker build -f Dockerfile.debank \
-  --build-arg ACCESS_TOKEN=<github-token> \
-  -t consistency-checkerx:local .
+docker build -t consistency-checkerx:local .
 ```
 
 ## Multi-Chain / Multi-Version Deployment
@@ -185,9 +190,9 @@ Ensure the following do not conflict across instances:
 
 ## Troubleshooting
 
-### No log output after startup
+### Service is running but no blocks are processed
 
-Check Kafka inner broker connectivity and whether the topic exists. The service blocks at `FetchMessage` waiting for messages.
+When no message arrives within `msg_wait_timeout` (default 5 seconds), the service refreshes node states and fetches again, so the logs only show node checks. Check Kafka inner broker connectivity, whether the inner topic exists, and whether the write node is publishing to it.
 
 ### "no node" error
 
