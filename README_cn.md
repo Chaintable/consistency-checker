@@ -9,6 +9,7 @@ Inner Kafka (BlockChangeNotification)
   -> 消息校验 & 去重
   -> 轮询副本节点直到 ready_ratio 达标
   -> 从 S3 获取验证哈希
+  -> 将被 drop 的区块在 S3 中标记为 fork
   -> 写入 Pebble DB + Fork 检测
   -> 标记 S3 中同高度的 fork 区块
   -> 发布到 Outer Kafka (drop blocks + new blocks)
@@ -27,16 +28,23 @@ Inner Kafka (BlockChangeNotification)
 | 包 | 职责 |
 |---|------|
 | `check/check.go` | 核心检查器：消息处理、节点轮询、S3 读写、Kafka 发布、etcd 状态同步 |
+| `check/fork_scan.go`、`check/fork_scan_batch.go` | 周期性 fork 标记巡检：最近高度窗口模式和持久化连续模式 |
 | `check/etcd_lock.go` | 分布式锁：基于 etcd 租约的 Leader 选举，WatchDog 自动续约 |
 | `nodes/map.go` | 全局 NodeMap：通过 etcd watch 实时同步节点列表 |
 | `nodes/node.go` | 节点健康检查：JSON-RPC `eth_blockNumber`，状态分类（latest/delayed/offline） |
 | `db/consistency.go` | Pebble DB 封装：双索引（`h{hash}` -> BlockInfo, `n{number}` -> hash），RLP 编码 |
+| `db/fork_scan.go` | 连续巡检进度，存于 Pebble DB |
 | `cmd/checker/server.go` | HTTP 服务：JSON-RPC 2.0 API + Prometheus `/metrics` 端点 |
 | `config/config.go` | YAML 配置加载，含默认值 |
+| `metrics/metrics.go` | Prometheus 指标定义 |
+
+### 节点注册与状态
+
+leafage-evm 追上链头后把自己注册到 etcd，key 为 `{chainID}/nodes/{ip}_{port}`（版本模式为 `{chainID}/{version}/nodes/{ip}_{port}`），`stateType` 初始为 `2`。checker 轮询每个已注册节点的高度并维护 `stateType`：`1` 已达到目标高度，`2` 落后，`3` 离线。状态变化在 `ready_ratio` 达标的轮次写入 etcd。节点离线且没有 etcd 租约时，其 key 会被删除。
 
 ## 前置依赖
 
-- Go 1.23+
+- Go 1.26+
 - Kafka broker（inner 用于消费，outer 用于生产）
 - etcd 集群（v3）
 - AWS S3 存储桶访问权限
@@ -53,7 +61,7 @@ go build -o checker cmd/checker/*.go
 ### 配置
 
 ```bash
-cp config.yml my-config.yml
+cp deploy/config/config.yml my-config.yml
 # 编辑 my-config.yml 配置你的环境
 ```
 
@@ -125,7 +133,7 @@ fork_scan_lookback: -1
 - 保留 DB 时，只在启动恢复阶段同时满足以下证据才识别为跳过了 inner 消息范围：同一 topic/partition 的新 offset 与已保存位置存在断档、启动 outer 锚点不同于已保存的发布锚点、新通知通过原有连续性校验或已发布链尾的重放校验。此时以该启动 outer 锚点重建基线，并记录证据日志。此识别有明确边界：缺少消息位置、topic/partition 改变、或仅有 offset 断档，都不足以识别所有外部 group reset。主流程不对齐时继续重试；覆盖范围内缺 canonical 时巡检停在该高度，均不会静默跳到 latest。
 - 读取错误、元数据损坏、S3 失败、个别索引缺失都不会重建基线。游标损坏或读取失败会阻止启动。checker 不自动清库或 reset Kafka offset。
 
-启用连续模式后应观察 `fork_scan_backlog` 的走势，确认扫描吞吐跟得上目标链。连续游标保证覆盖范围内的每个高度接受一次延迟检查。如果对象在该高度扫描成功后才上传或被覆盖（例如几天后），仍可能无法发现；连续模式不做无限历史复查。已知 reorg 可以回扫到初始基线以下的高度。`fork_scan_interval_sec <= 0` 关闭所有巡检模式，显式配置 `fork_scan_lookback: 0` 也会关闭巡检。新版本兼容旧配置；旧二进制不能解析 `-1`，回滚镜像时须同时改回正值。
+启用连续模式后应观察 `pipeline_fork_scan_backlog` 的走势，确认扫描吞吐跟得上目标链。连续游标保证覆盖范围内的每个高度接受一次延迟检查。如果对象在该高度扫描成功后才上传或被覆盖（例如几天后），仍可能无法发现；连续模式不做无限历史复查。已知 reorg 可以回扫到初始基线以下的高度。`fork_scan_interval_sec <= 0` 关闭所有巡检模式，显式配置 `fork_scan_lookback: 0` 也会关闭巡检。新版本兼容旧配置；旧二进制不能解析 `-1`，回滚镜像时须同时改回正值。
 
 ## API
 
@@ -200,8 +208,8 @@ Prometheus 指标通过 `GET /metrics` 暴露：
 | 指标 | 类型 | 说明 |
 |------|------|------|
 | `pipeline_node_info` | Gauge | 节点/角色信息（标签：`chain_id`, `role`） |
-| `pipeline_block_num` | Gauge | 最新推送的区块高度 |
-| `pipeline_block_time` | Gauge | 最新推送的区块时间戳 |
+| `pipeline_block_num` | Gauge | 正在推送的最新区块高度；在写入 outer Kafka 之前更新，不代表写入已成功 |
+| `pipeline_block_time` | Gauge | 正在推送的最新区块时间戳；与 `pipeline_block_num` 同时更新 |
 | `pipeline_replica_ready_wait_seconds` | Histogram | 等待副本追上通知高度的耗时 |
 | `pipeline_replica_ready_timeouts_total` | Counter | 副本未在 `check_timeout_ms` 内追上高度的次数 |
 | `pipeline_process_publish_seconds` | Histogram | 从开始处理 inner 通知到 outer 通知全部写完的耗时 |
